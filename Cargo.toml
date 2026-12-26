@@ -10,6 +10,7 @@ exclude = [
     "examples/ch573-observer",
     "examples/ch573-rf-smoke",
     "examples/ch582-rf-smoke",
+    "examples/ch582-peripheral",
     "examples/ch592-rf-smoke",
     "examples/ch585-rf-smoke",
 ]

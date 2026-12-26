@@ -46,6 +46,8 @@ that probe now maps to CH585.
   local-only: `local-docs/results/ch592-p1-s0-20261222/`). That sentence was
   the 2026-12-22 state. Later connection evidence is in the 2026-12-25 item.
 
+- **CH582M / CH583 lower-layer status (2026-12-26):** The CH582M LE 1M RF smoke remains board-verified. The shared `LinkRadio` adapter now has an initial on-air result: Linux BlueZ discovered and connected to the finite peripheral fixture, and the link stayed up through its 60-second run budget. Host tests and both CH582M example builds pass. The official CH583 EVT `RF_PHY` example calls the prebuilt BLE library and does not provide a source LL implementation to port directly. Open gate: obtain over-air packet evidence for connection-event RX capture/reload and exact software T_IFS timing; CH583M remains unverified.
+
 - **Done (bring-up):** CH573 RF smoke + FamilyCaps (`ch573-rf-bringup`; probe
   `1a86:8010:5CED8F06E1D2`, Chip ID `0x73000000`). ADV_NONCONN_IND on
   37/38/39 (AdvA `c1:ff:ee:00:00:73`, name `wch573`) **passes on air** with
