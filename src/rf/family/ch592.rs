@@ -308,8 +308,8 @@ impl Ch592Radio {
         unsafe {
             regs::write(RFEND_BASE, rfend::CFG28, RFEND_INIT.dev_init_0x28.value);
 
-            // +0x3C
-            regs::rmw(RFEND_BASE, rfend5::CFG3C, 0xf8ff_ffff, 0x2000_0000);
+            // EVT preserves bits with 0xf8ff_ffff. rmw takes the inverse as its clear mask.
+            regs::rmw(RFEND_BASE, rfend5::CFG3C, !0xf8ff_ffff, 0x2000_0000);
             regs::rmw(RFEND_BASE, rfend5::CFG3C, 0xe000_0000, 0x4000_0000);
             // `lui a3, 0xffff1; addi -1` = 0xffff0fff (bits 12..15), then
             // `lui a3, 5` = 0x5000 — a 4-bit field, not bit 16.
