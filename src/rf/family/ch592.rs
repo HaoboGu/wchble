@@ -31,7 +31,7 @@ use crate::rf::analog::{self, AnalogInit};
 use crate::rf::family::caps::FamilyCaps;
 use crate::rf::family::tables::{BbDevInit, Certainty, LleDevInit, RegInit, RfendInit};
 use crate::rf::isr::IsrState;
-use crate::rf::regs::{self, bb, bb_irq, lle, rfend};
+use crate::rf::regs::{self, autocfg, bb, bb_irq, lle, rfend};
 use crate::rf::timing::{v208_rx_capture_reload_half_us, v208_tx_window_half_us};
 use crate::rf::txrx::{tx_frame_valid, DmaBuf, MAX_PDU, RX_DMA_MIN};
 use crate::rf::{Channel, PhyMode, Radio, RfCallback, RfEvent};
@@ -349,10 +349,11 @@ impl Ch592Radio {
             regs::write(BB_BASE, bb::CFG34, BB_DEV_INIT.cfg34.value);
 
             regs::rmw(BB_BASE, bb::AUTOCFG, 0, 0x8000_0000);
+            // EVT uses CFG_MASK to preserve bits. rmw takes its inverse to clear the power field.
             regs::rmw(
                 BB_BASE,
                 bb::AUTOCFG,
-                0x81ff_ffff,
+                !autocfg::CFG_MASK,
                 (u32::from(tp) & 0x3f) << 25,
             );
 
