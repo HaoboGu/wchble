@@ -71,7 +71,18 @@ local TX result and uses a CRC-valid peer NESN for acknowledgement.
 Silicon validation of the receive-phase TX gate and response timing
 remains open.
 
-The board results below describe earlier images that preloaded responses.
+## Board result for the 32-row trace
+
+The default 60-second image built with `480e8e6`'s trace change had ELF
+SHA-256 `bc5eb886182c119192eb92bf23f48446d241f110d49aac862e21c5a8b9cd1611`.
+Five CH585 LE 1M connection trials succeeded on the first attempt. Each
+returned a CRC-good ATT Exchange MTU Response with MTU 23 and closed on
+central termination. The peripheral parked at 60 seconds with LLE CMD 0.
+The trace retained its opening rows and rolling tail after 28 overwrites.
+This run did not measure peak stack use.
+
+The historical results below describe earlier images that preloaded responses.
+
 ## Board result, 2026-12-22
 
 Probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`. Sniffer serial
@@ -134,5 +145,6 @@ connection waits.
 - The run-limit terminate is host-tested through the shared API and has not
   closed a board connection.
 - advDelay was not measured as a distribution.
-- The updated receive and TX sequence has not been validated on a board.
+- The 32-row image was exercised with LE 1M ATT MTU exchange and central
+  termination. The full `long-run` duration was not measured.
 - The package and LED pins of this board are still unrecorded.

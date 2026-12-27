@@ -78,6 +78,28 @@ CH585 sent 70 addressed `SCAN_REQ` frames and detected no matching
 and zero HCI command failures. The scanner cannot show whether each
 request reached the CH592.
 
+## Board regression for failed responses and reconnects
+
+A CH585 central ran five trials per group on LE 1M. In each group, five
+connected on the first attempt and five connected within the allowance of
+two retries. No connection retries were needed. Each group completed ten
+GATT reads and five writes.
+
+The groups used the `cc49cc7` production image and three diagnostic
+variants for the following cases:
+
+- Late response. On each link the central saw no response sync in the
+  affected event. Its NESN stayed unchanged until it received the
+  CRC-good retransmission in the next event.
+- Missing completion as seen by the link layer. The diagnostic variant
+  replaced the backend's `Completed` result for an ATT Read Response with
+  `Unconfirmed` at the link-layer boundary. The central received the
+  response with good CRC in all five trials, advanced NESN, and saw no
+  repeat of that response in the next event.
+- Supervision timeout. After the first GATT cycle the central stopped
+  transmitting for about two seconds. Both ends recorded `0x08`. Four
+  fresh connections then completed GATT and normal central termination.
+
 ## Historical result, 2026-12-25
 
 An earlier image accepted `CONNECT_IND` from a CH585 central and then
@@ -88,7 +110,8 @@ over 133 events and zero GATT reads and writes. ELF SHA-256
 ## Limits
 
 Board coverage is limited to LE 1M. LE 2M, DLE, the 30-minute duration,
-failed stops and CH592 as an active scanner remain unverified. The CH585
-receiver verified CRC and PDU bytes in the sampled responses. An LLE
-completion indicates a local hardware event. Peer acknowledgment still
-depends on receiving a valid NESN.
+failed stops and CH592 as an active scanner remain unverified. Peer receipt
+with a naturally missing hardware completion also remains unverified. The
+CH585 receiver verified CRC and PDU bytes in the sampled responses. An LLE
+completion indicates a local hardware event. Peer acknowledgment depends
+on receiving a valid NESN.
