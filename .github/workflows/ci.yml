@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host library (${{ matrix.profile }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: controller
+            features: controller
+          - profile: CH585 controller
+            features: ch585,controller
+          - profile: CH585 multi-link
+            features: ch585,controller,multi-link
+          - profile: small-ram
+            features: controller,small-ram
+          - profile: small-ram with 128-byte HCI packets
+            features: controller,small-ram,hci-packet-128
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test shared library
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: cargo test --locked --lib --features "$FEATURES"
+
+  host-fixtures:
+    name: Host fixture (${{ matrix.fixture }}${{ matrix.features && format(' / {0}', matrix.features) || '' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: trouble-host
+          - fixture: secure-host
+            features: secure
+          - fixture: secure-host
+            features: accept-control
+          - fixture: hid-host
+    steps:
+      # These manifests find Trouble at ../../../trouble/host.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wchble
+          persist-credentials: false
+      - name: Check out Trouble
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: embassy-rs/trouble
+          ref: 3aa6fd27b89cd5fc35f5c9b4f0c7f66795a14f70
+          path: trouble
+          persist-credentials: false
+      - name: Test Host fixture
+        working-directory: wchble
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+          FEATURES: ${{ matrix.features }}
+        run: |
+          args=()
+          if [[ -n "$FEATURES" ]]; then
+            args+=(--features "$FEATURES")
+          fi
+          cargo test --locked --manifest-path "tests/$FIXTURE/Cargo.toml" "${args[@]}"
+
+  firmware:
+    name: Firmware (${{ matrix.example }}${{ matrix.features && format(' / {0}', matrix.features) || '' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: ch585-central
+            trouble: true
+          - example: ch585-trouble-gatt
+            trouble: true
+          - example: ch592-peripheral
+          - example: ch592-peripheral
+            features: long-run
+          - example: ch592-trouble-adv
+            trouble: true
+          - example: ch573-peripheral
+          - example: ch573-trouble-adv
+            trouble: true
+          - example: ch32v208-central
+            hal: ch32-hal
+            trouble: true
+          - example: ch32v208-trouble-gatt
+            hal: ch32-hal
+            trouble: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wchble
+          persist-credentials: false
+      # Match the sibling HAL revisions used for CH59x/CH58x/CH57x and V208 builds.
+      - name: Check out ch5xx-hal
+        if: matrix.hal != 'ch32-hal'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ch32-rs/ch5xx-hal
+          ref: dc1905c3a576f0eb86e942d4cdcc747e71d10d33
+          path: ch5xx-hal
+          persist-credentials: false
+      - name: Check out ch32-hal
+        if: matrix.hal == 'ch32-hal'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ch32-rs/ch32-hal
+          ref: d7c61720c52168cdca60069c6f75f9aa0b047150
+          path: ch32-hal
+          persist-credentials: false
+      - name: Check out Trouble
+        if: matrix.trouble
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: embassy-rs/trouble
+          ref: 3aa6fd27b89cd5fc35f5c9b4f0c7f66795a14f70
+          path: trouble
+          persist-credentials: false
+      # Cargo reads rust-toolchain.toml and the example's target configuration.
+      - name: Link release firmware
+        working-directory: wchble/examples/${{ matrix.example }}
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          args=()
+          if [[ -n "$FEATURES" ]]; then
+            args+=(--features "$FEATURES")
+          fi
+          cargo build --locked --release "${args[@]}"
