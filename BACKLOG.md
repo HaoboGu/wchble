@@ -46,6 +46,8 @@ that probe now maps to CH585.
   local-only: `local-docs/results/ch592-p1-s0-20261222/`). That sentence was
   the 2026-12-22 state. Later connection evidence is in the 2026-12-25 item.
 
+- **CH582M / CH583 status (2026-12-27)**. The [CH582M P2 GATT fixture](examples/ch582-peripheral/README.md) passed discovery, read/write, notification, reconnect, and the sustained connection test with Linux BlueZ. nRF Sniffer confirmed normal disconnect ACK timing on CH582M. CH583M board validation remains open.
+
 - **Done (bring-up):** CH573 RF smoke + FamilyCaps (`ch573-rf-bringup`; probe
   `1a86:8010:5CED8F06E1D2`, Chip ID `0x73000000`). ADV_NONCONN_IND on
   37/38/39 (AdvA `c1:ff:ee:00:00:73`, name `wch573`) **passes on air** with

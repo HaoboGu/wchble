@@ -1,8 +1,9 @@
 # BLE capability parity: WCH EVT examples vs wchble
 
-Status: 2026-12-25. CH592 rows updated on branch `ch592-p3-peripheral`,
-rebased onto `main` @ `f18131a`. Previous status: 2026-12-22, `main` @
-`23fd1c5`, after the RF smoke re-run on probe `1a86:8010:2FC58F06B4A9`.
+Status: 2026-12-27. The CH582M Trouble GATT peripheral passed BlueZ discovery,
+read/write/read-back, notification, reconnect, and a 275.644-second hold.
+Intermittent disconnect timeouts remain under investigation.
+nRF Sniffer confirmed normal disconnect ACK timing on CH582M. CH583M board validation remains open.
 
 Previous status: 2026-12-20, `main` @ `196ba68` plus the `ch32v208-parity`
 branch commits. V208 CP dual-role now lives in `examples/ch32v208-cp-gatt`
@@ -123,7 +124,7 @@ connection. Coexistence must be tested separately.
 | CH32V208 BLE Host | `openwch/ch32v20x @ b375bbb`, `EVT/EXAM/BLE/*` (external-evidence) | Same example families, including PAwR/SYNC folders | `board-verified` peripheral/NUS/secure/DLE/2M (`examples/ch32v208-ble`), SoftRunner DTM (`examples/ch32v208-dtm`), extended scan/sync (`examples/ch32v208-ext-scan`), raw-HCI extended/periodic advertising (`examples/ch32v208-ext-adv`), encrypted HID keyboard + privacy/FAL (`examples/ch32v208-hid-keyboard`, 2026-12-16; privacy/FAL re-run 2026-12-20 after the `9d0056f` CCCD snapshot fix), Mac/Android central 3/3 via scheduled TX (`examples/ch32v208-central`, `CONNECT_OFFSET=120`, 2026-12-16), CP 1P+1C outbound GATT (`examples/ch32v208-cp-gatt`, 2026-12-16 combined image); HOGP builds/links (binary) on the 2026-12-19 split crate, board not verified; 1P+3C `multi-link` SRAM-limited | Secondary target; Coded explicitly rejected; PAwR not verified |
 | CH573 BLE Host | CH573 EVT examples | Legacy broadcaster/observer/peripheral/scannable; no SYNC/PAwR | `board-verified` legacy roles; P5 Host/GATT Mac (2026-12-17) and Android ADV+GATT (2026-12-18) on `examples/ch573-trouble-adv` | Reconnection / deadline expiry still open |
 | CH592 BLE Host | CH592 EVT examples | Same families as CH583 plus RemoteController; the local CH592 EVT has no PAwR folder | `board-verified` RF smoke (`examples/ch592-rf-smoke`, 2026-12-22) and connect-only peripheral (`examples/ch592-peripheral`): SCAN_RSP T_IFS on air, connection close in firmware counters (2026-12-25). No Host example | Host and GATT not started; connection-event T_IFS not remeasured on the current image |
-| CH583 BLE Host | CH583 EVT examples | Same families as CH592 minus RemoteController | `code` RF smoke only (`examples/ch582-rf-smoke`); backend lacks `LinkRadio` | Code-only; no current board |
+| CH583 BLE Host | CH583 EVT examples | Same families as CH592 minus RemoteController | Shared LinkRadio; CH582M Trouble GATT discovery, read/write/read-back, notification, and reconnect passed with BlueZ | 1M peripheral verified on CH582M; central role and CH583M board validation remain open |
 | CH572 / CH595 | CH572/CH595 EVT examples | CH572: peripheral/HID/SpeedTest/RF_PHY; CH595: broad family | `absent`; both are `stub_radio!` backends | Out of scope until MMIO is ported and a board is available |
 
 ## Per-chip support
@@ -134,7 +135,8 @@ connection. Coexistence must be tested separately.
 | CH32V208 | 5.3 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | Peripheral/NUS, secure, DLE, 2M, DTM, extended scan/sync, raw-HCI ext/periodic adv, HID keyboard + privacy/FAL, central, CP 1P+1C | `board-verified` (HID/privacy/FAL/DTM/ext/periodic/central Mac+Android; CP outbound GATT) | Secondary target; 64 KiB SRAM; HOGP builds/links (binary), board not verified; 1P+3C multi-link SRAM-limited (`multi-link` Host links ~49 KiB BSS) |
 | CH573 | 4.2 | 1M | Full `LinkRadio` | Legacy adv/observer/peripheral/scannable + Host GATT (Mac + Android) | `board-verified` | P5 Mac GATT 2026-12-17; Android ADV+GATT 2026-12-18 (`d4c838c2…`); 18 KiB SRAM; `small-ram` HCI 128 B; TX `.highcode` carve-out |
 | CH592 | 5.4 | 2M/1M | Full `LinkRadio`; Coded explicitly rejected | RF smoke and connect-only peripheral | `board-verified` RF smoke 2026-12-22 and peripheral SCAN_RSP T_IFS; connection close is firmware-counter evidence on 2026-12-25. Probe `1a86:8010:2FC58F06B4A9` (Chip ID `0x92000000`). The 2026-11-08 run on `F93D…` is untrusted history | 26 KiB SRAM; no Host example yet |
-| CH583 | 5.0 | 2M/1M/500K/125K | `Radio` only, no `LinkRadio`; 1M-only `check_mode` | RF smoke only | No current board | Code-only; Coded/2M driver gap |
+| CH582M | 5.0 | 1M in current backend | Shared CH582/CH583 LinkRadio | [Trouble GATT peripheral](../examples/ch582-peripheral/README.md) | BlueZ GATT discovery, read/write/read-back, notification, reconnect, and 275.644-second connection hold | nRF Sniffer confirmed normal disconnect ACK timing; intermittent disconnect timeouts remain under investigation |
+| CH583M | 5.0 | Datasheet lists 2M/1M/500K/125K | Shares the `ch583` backend; current `check_mode` only accepts 1M | No CH583M fixture | No current board evidence | Must be tested separately; no Host/GATT or non-1M driver validation |
 | CH572 | 5.0 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
 | CH595 | 5.4 | 2M/1M | `stub_radio!` | None | No current board | Out of scope |
 
@@ -148,7 +150,7 @@ connection. Coexistence must be tested separately.
 | DTM | Phase 4 SoftRunner: `board-verified` on both CH585 and CH32V208 for 1M/2M RX and TX (2026-12-16 V208 two-way round: V208 RX `rx_ok` 15131/20997, V208 TX with CH585 RX 17339/25467). UART H4 / vendor VS / Coded / CH573 board gate remain open |
 | Profiles | Phase 5 inventory: HRS/CSC/RSC/HID mouse/consumer/touch/ANCS/SpeedTest remain `absent` on CH585 and CH32V208 (GATT/HOGP primitives exist; no profile examples). ANCS would be `peer-limited` without iPhone; BLE_USB/NFC/IoCHub out |
 | PAwR | Phase 6 stretch, CH585; no claim if timing fails |
-| PHY honesty | Phase 7: Coded is rejected explicitly by CH32V208/CH585/CH592 `set_phy` and by HCI; no Coded board claim; CH583 code-only rejects non-1M |
+| PHY honesty | Phase 7: Coded is rejected explicitly by CH32V208/CH585/CH592 `set_phy` and by HCI; no Coded board claim; CH582/CH583 currently reject non-1M in code |
 | OTA | Blocked; document size/layout conditions, do not build CRC-only DFU |
 | Mesh/LWNS/RF_Basic/RF_PHY | Out of scope |
 | CH572/CH595 | Out of scope until MMIO ported and board available |
@@ -165,10 +167,11 @@ connection. Coexistence must be tested separately.
 3. **CH585/CH592/CH32V208 Coded.** `set_phy` now rejects Coded explicitly by
    keeping 1M; the datasheets list only 2M/1M and no Coded board evidence exists.
    The old fall-through behaviour is removed.
-4. **CH583 hardware vs driver.** The datasheet and vendor library expose
-   2M/500K/125K, but `src/rf/family/ch583.rs` rejects every non-1M mode and
-   does not implement `LinkRadio`. Do not infer CH583 capability from the
-   datasheet alone.
+4. **CH582/CH583 hardware vs driver.** `src/rf/family/ch583.rs` now implements
+   the shared `LinkRadio`; CH582M P2 GATT passed with Linux BlueZ.
+   The backend accepts LE 1M. nRF Sniffer measured normal CH582M connection
+   exchanges. CH583M has no board evidence.
+   Datasheet or vendor-library PHY claims do not establish driver support.
 5. **Official folder names.** `SYNC_ADV` demonstrates periodic advertising,
    not periodic advertising plus a connection. `Broadcaster` is
    `ADV_NONCONN_IND`, not scannable. `PAwR_ADV` includes a central connection

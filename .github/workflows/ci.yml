@@ -95,6 +95,11 @@ jobs:
           - example: ch573-peripheral
           - example: ch573-trouble-adv
             trouble: true
+          - example: ch582-peripheral
+            trouble: true
+          - example: ch582-peripheral
+            features: long-run
+            trouble: true
           - example: ch32v208-central
             hal: ch32-hal
             trouble: true
