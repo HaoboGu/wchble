@@ -28,7 +28,7 @@ use crate::rf::family::tables::{BbDevInit, Certainty, LleDevInit, RegInit, Rfend
 use crate::rf::isr::IsrState;
 use crate::rf::regs::{self, autocfg, bb, lle, rssi};
 use crate::rf::txrx::{tx_frame_valid, HalfUs, RX_DMA_MIN};
-use crate::rf::{Channel, PhyMode, Radio, RfCallback, RfEvent};
+use crate::rf::{Channel, LinkRadio, PhyMode, Radio, Response, RfCallback, RfEvent, RxState};
 use crate::time::InstantUs;
 use crate::{Error, Result};
 
@@ -311,6 +311,9 @@ mod lle583_irq {
 // iSLER leaves this flag unimplemented for CH582/583.
 const RX_CRC_ERROR: u8 = 1 << 4;
 const RX_FOOTER: usize = 4;
+const BB_RX_CAPTURE: u32 = 1 << 6;
+const BB_RX_CLEAR_MASK: u32 = (1 << 5) | BB_RX_CAPTURE;
+const RX_CAPTURE_RELOAD_HALF_US: u32 = 4_220;
 
 static RADIO_TAKEN: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
 
@@ -412,6 +415,18 @@ impl Ch583Radio {
         }
     }
 
+    fn copy_rx_frame(&mut self, destination: *mut u8) {
+        dma_fence();
+        let len = 2 + usize::from(self.scratch[1]);
+        let footer = &self.scratch[len..len + RX_FOOTER];
+        self.isr.rx_crc_ok = footer[3] & RX_CRC_ERROR == 0;
+        self.isr.last_rx_len = self.scratch[1];
+        // SAFETY: `rx_basic` requires a live destination of at least RX_DMA_MIN.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.scratch.as_ptr(), destination, len);
+        }
+    }
+
     /// Cancel any pending transfer and confirm the engine has returned idle.
     pub fn stop(&mut self, clock: &impl InstantUs) -> bool {
         if !self.initialized {
@@ -451,16 +466,7 @@ impl Ch583Radio {
         } else if !done {
             RfEvent::RxTimeout
         } else {
-            dma_fence();
-            let len = 2 + usize::from(self.scratch[1]);
-            let footer = &self.scratch[len..len + RX_FOOTER];
-            self.isr.rx_crc_ok = footer[3] & RX_CRC_ERROR == 0;
-            self.isr.last_rx_len = self.scratch[1];
-            // SAFETY: rx_basic requires a live disjoint buffer of at least
-            // RX_DMA_MIN bytes through completion, including this copy.
-            unsafe {
-                core::ptr::copy_nonoverlapping(self.scratch.as_ptr(), destination, len);
-            }
+            self.copy_rx_frame(destination);
             RfEvent::RxDone
         };
         self.isr.dispatch(event, status);
@@ -662,5 +668,60 @@ impl Radio for Ch583Radio {
 
     fn crc_ok(&self) -> bool {
         self.isr.rx_crc_ok
+    }
+}
+
+impl LinkRadio for Ch583Radio {
+    fn response_lead_us(&self) -> u32 {
+        // On CH582M, a 120 µs command delay measured 156 µs from the end
+        // of SCAN_REQ to the start of SCAN_RSP. Allow for RX/TX latency.
+        114
+    }
+
+    fn clear_rx_status(&mut self) {
+        unsafe {
+            let status = regs::read(LLE_BASE, lle::IRQSTAT);
+            regs::write(LLE_BASE, lle::IRQSTAT, status & lle583_irq::TRANSFER);
+            regs::rmw(BB_BASE, bb::IRQSTAT, BB_RX_CLEAR_MASK, 0);
+        }
+        self.isr.rx_crc_ok = false;
+        self.isr.last_rx_len = 0;
+    }
+
+    fn rx_state(&mut self) -> RxState {
+        let status = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
+        let done = status & lle583_irq::RX_DONE != 0;
+        if done {
+            if let Some(destination) = self.rx_destination {
+                self.copy_rx_frame(destination);
+            }
+        }
+        let bb_status = unsafe { regs::read(BB_BASE, bb::IRQSTAT) };
+        RxState {
+            done,
+            crc_ok: self.isr.rx_crc_ok,
+            captured: bb_status & BB_RX_CAPTURE != 0,
+        }
+    }
+
+    fn note_capture(&mut self, _now_us: u32) {
+        unsafe {
+            regs::rmw(BB_BASE, bb::IRQSTAT, BB_RX_CLEAR_MASK, 0);
+            regs::write(LLE_BASE, lle583::TMR2, RX_CAPTURE_RELOAD_HALF_US);
+        }
+    }
+
+    fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
+        Ch583Radio::stop(self, clock)
+    }
+
+    unsafe fn respond<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start: u32,
+    ) -> Result<Response> {
+        // CH583's basic TX path requires a nonzero completion timeout.
+        unsafe { self.tx_basic(clock, frame, 10_000, Some(start)) }.map(|()| Response::Completed)
     }
 }

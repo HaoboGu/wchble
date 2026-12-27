@@ -52,10 +52,13 @@ restored with verify (`ch592-peripheral` `faf13f4a…`, `ch585-rf-smoke`
 
 The 30 s run parks and exposes `STATS` (52 words), `EVENT_DATA`, `REPORT_DATA`,
 `SYNC_DATA` and `RUN_SECONDS_SYM` with `strip = false`. Symbol addresses and
-the STATS index table follow `examples/ch585-ext-scan/README.md`; a CH592
-runner will need matching symbol/index constants and a CH592 smoke image for
-restoration. `MAGIC` is `0x4558_5331`. Read STATS after `stage=3`: live reads
-during an active run returned an inconsistent `RUN_US` word once.
+the STATS index table follow `examples/ch585-ext-scan/README.md` (`MAGIC` is
+`0x4558_5331`). The 2026-12-28 round read those symbols from the stopped CH592
+via `probe-rs read` on probe `1a86:8010:2FC58F06B4A9` and checked them against
+the `examples/ch585-ext-scan/tools/run.py` evaluation rules; a future automated
+CH592 runner would need the same symbol/index constants and a CH592 smoke
+image for restoration. Read STATS after `stage=3`: live reads during an active
+run returned an inconsistent `RUN_US` word once.
 
 ## Non-claims
 

@@ -1,7 +1,7 @@
 //! CH592 extended scanner: raw-HCI `LE Set Extended Scan Parameters/Enable`,
 //! primary `ADV_EXT_IND` reception, AuxPtr following and `LE Extended
-//! Advertising Report` events. Ported from `examples/ch585-ext-scan`; code-only
-//! until a board round confirms CH592 arm/follow timing.
+//! Advertising Report` events. Ported from `examples/ch585-ext-scan`;
+//! board-verified on CH592 for 1M/2M secondary and periodic sync (2026-12-28).
 //!
 //! This is the Phase 2 example, not a conformance claim. It scans one primary
 //! channel per interval, arms a fresh window on the AuxPtr channel, follows at

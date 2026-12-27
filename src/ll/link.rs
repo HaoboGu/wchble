@@ -86,6 +86,8 @@ impl AclReply {
 // numbers are part of the acceptance tooling.
 const STAT_RX_ARM: usize = 6;
 const STAT_RX_DONE: usize = 7;
+// `receive` is shared with advertising windows; this total is not
+// connection-only.
 const STAT_CRC_ERR: usize = 8;
 const STAT_INVALID_PDU: usize = 9;
 const STAT_FIRST_ANCHOR: usize = 15;
@@ -1405,6 +1407,17 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // only airtime fact available (§4.5.1).
             let first = !s.conn.established();
             if !s.conn.on_rx_anchor_crc(packet.end, packet.air_len) {
+                #[cfg(any(feature = "ch583", test))]
+                host.trace(
+                    clock.now_us(),
+                    3,
+                    event,
+                    channel,
+                    header,
+                    packet.air_len,
+                    packet.end,
+                    0,
+                );
                 return match s.expiration(host, packet.end) {
                     Some(reason) => EventEnd::Close(reason),
                     None => EventEnd::Close(0x08),
@@ -1423,6 +1436,17 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 if !radio.stop(clock) {
                     return EventEnd::Stopped;
                 }
+                #[cfg(any(feature = "ch583", test))]
+                host.trace(
+                    clock.now_us(),
+                    3,
+                    event,
+                    channel,
+                    header,
+                    packet.air_len,
+                    packet.end,
+                    0,
+                );
                 break;
             }
             // §4.5.1: answer the first CRC-error packet with a retransmission
@@ -1435,7 +1459,19 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 .end
                 .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
             // SAFETY: forwarded from this unsafe entry point's caller.
-            let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
+            let result = unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) };
+            #[cfg(any(feature = "ch583", test))]
+            host.trace(
+                clock.now_us(),
+                3,
+                event,
+                channel,
+                header,
+                packet.air_len,
+                packet.end,
+                u32::from(tx.0[0]),
+            );
+            let sent = match result {
                 TxResult::Sent => true,
                 TxResult::Unconfirmed => {
                     s.link.note_tx_attempt();
@@ -1816,6 +1852,14 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         if retry {
             host.stat_inc(STAT_RETRANSMIT);
         }
+        let tx_header = u32::from(tx.0[0]);
+        // The CH582 fixture decodes these extra bits in its SRAM snapshot.
+        // Keep the other backends' trace work and format unchanged.
+        let tx_trace = if cfg!(any(feature = "ch583", test)) {
+            tx_header | (1 << 8) | (u32::from(sent) << 9)
+        } else {
+            tx_header
+        };
         host.trace(
             clock.now_us(),
             3,
@@ -1824,7 +1868,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             header,
             payload.len() as u8,
             packet.end,
-            u32::from(tx.0[0]),
+            tx_trace,
         );
         if first_exchange {
             host.trace(
