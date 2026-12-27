@@ -106,13 +106,13 @@ jobs:
         with:
           path: wchble
           persist-credentials: false
-      # Match the sibling HAL revisions used for CH59x/CH58x/CH57x and V208 builds.
+      # Pin the upstream sibling HAL revisions for reproducible firmware builds.
       - name: Check out ch5xx-hal
         if: matrix.hal != 'ch32-hal'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ch32-rs/ch5xx-hal
-          ref: dc1905c3a576f0eb86e942d4cdcc747e71d10d33
+          ref: 10b3b5903f71ceaf0d3aee3a8f5d28aaa5679eeb
           path: ch5xx-hal
           persist-credentials: false
       # ch5xx-hal's build script reads chip YAML from ../ch5xx-data/data.
@@ -121,7 +121,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ch32-rs/ch5xx-data
-          ref: 1729bd98458f63a1b1bc54323e64ca3cb1547e01
+          ref: 6f98541fdc1cdbabb2285b62ccedb9a4f1238582
           path: ch5xx-data
           persist-credentials: false
       - name: Check out ch32-hal
@@ -129,7 +129,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ch32-rs/ch32-hal
-          ref: d7c61720c52168cdca60069c6f75f9aa0b047150
+          ref: 5ef9b0bf640469a4cebba405c68a2cd621abbf8a
           path: ch32-hal
           persist-credentials: false
       - name: Check out Trouble
