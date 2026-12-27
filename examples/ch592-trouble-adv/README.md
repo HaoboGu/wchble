@@ -43,9 +43,10 @@ The target is `riscv32imac-unknown-none-elf`.
 ## Board result for the register fixes through 591ef5e
 
 CH592 probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`, with a OnePlus
-CPH2411 central on LE 1M. Five matching links (48.75 ms interval, latency 0,
-5 s supervision timeout) connected and completed service discovery. The
-phone and board each recorded five successful GATT reads and five writes.
+CPH2411 central on LE 1M. The six attempts produced five accepted links, all with the
+requested parameters (48.75 ms interval, latency 0, 5 s supervision timeout).
+All five connected and completed service discovery. The phone and board
+each recorded five successful GATT reads and five writes.
 The board recorded 39/40 RX hits in the first eight events and 787/804
 across the five links. An RX hit required a clock capture and CRC-good RX.
 
@@ -65,9 +66,9 @@ writes. The production ELF SHA-256 was
 A separate diagnostic image missed the same response deadline on three
 connections. The CH585 receiver observed no clock capture or response in
 those windows and retransmitted with the same NESN. The next response
-matched the staged PDU and advanced the central's NESN. In five-second
-budget runs the peripheral closed with `0x16` after a confirmed peer ACK
-and with `0x22` when the central withheld the ACK.
+matched the staged PDU and advanced the central's NESN. With a five-second
+budget in a diagnostic build, two links closed locally with `0x16` after a
+peer ACK and one closed with `0x22` when the central withheld the ACK.
 
 The production image for `cc49cc7` completed three LE 1M connections with
 the CH585 central, with six GATT reads and three writes. Its ELF SHA-256
@@ -106,6 +107,15 @@ An earlier image accepted `CONNECT_IND` from a CH585 central and then
 closed with supervision timeout `0x08`. The board counted 25 RX packets
 over 133 events and zero GATT reads and writes. ELF SHA-256
 `15ca3ba99032b0459e9a5a1f49e1cbb1d322a65edcae7e8e9485bab23be169a7`.
+
+## CI coverage
+
+The [CI workflow](../../.github/workflows/ci.yml) runs shared Host library
+tests and native Trouble, secure and HID fixtures. The shared LL tests
+simulate a missing completion, peer ACK, supervision timeout and a fresh
+session with a fake radio. CI also links nine release example configurations
+across CH585, CH592, CH573 and CH32V208, including the CH592 and CH573
+`small-ram` Host examples. The firmware jobs finish at linking.
 
 ## Limits
 

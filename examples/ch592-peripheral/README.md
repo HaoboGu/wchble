@@ -14,10 +14,10 @@ advertising loop, `run_connection`, and the shared link hot paths stay in
 RAM. A flash-resident advertising loop missed `CONNECT_IND`. `memcpy` and
 `memset` are placed in RAM by `ram-mem.x`.
 
-`opt-level = "s"` is required to link; `opt-level = 3` overflowed SRAM by
-6536 bytes of `.bss` in the 2026-12-22 build. The link requires at least
-6 KiB between `_ebss` and `_stack_start`. The measured connection frames
-sum to 4288 bytes. With Rust 1.95.0, `cc49cc7` left 5464 bytes with the
+The release profile uses `opt-level = "s"` to limit SRAM use. In the
+2026-12-22 build, `opt-level = 3` overflowed SRAM by 6536 bytes of `.bss`.
+The link requires at least 6 KiB between `_ebss` and `_stack_start`. The
+measured connection frames sum to 4288 bytes. With Rust 1.95.0, `cc49cc7` left 5464 bytes with the
 64-row trace. Reducing the trace to 32 rows frees 1024 bytes and leaves
 6488 bytes with the same assertion and radio code. This is the stack
 space available at link time. `build.rs` passes `ram-mem.x` before
@@ -73,8 +73,9 @@ remains open.
 
 ## Board result for the 32-row trace
 
-The default 60-second image built with `480e8e6`'s trace change had ELF
-SHA-256 `bc5eb886182c119192eb92bf23f48446d241f110d49aac862e21c5a8b9cd1611`.
+The default 60-second image was built from `cc49cc7` with the trace change
+later committed as `480e8e6`. Its ELF SHA-256 was
+`bc5eb886182c119192eb92bf23f48446d241f110d49aac862e21c5a8b9cd1611`.
 Five CH585 LE 1M connection trials succeeded on the first attempt. Each
 returned a CRC-good ATT Exchange MTU Response with MTU 23 and closed on
 central termination. The peripheral parked at 60 seconds with LLE CMD 0.
@@ -97,9 +98,8 @@ verified. Wide capture, four runs.
 - 8 samples: 147, 147, 148, 148, 148, 148, 148, 148 us. All were `SCAN_RSP`
   headers `0x44`, length 17, CRC good, on the request channel.
 - 19 board-addressed requests were captured and 8 have a same-channel
-  `SCAN_RSP`. The other 11 are not evidence of no response, because the
-  sniffer left the channel. Firmware counted 28 accepted requests and 28
-  completed responses.
+  `SCAN_RSP`. The sniffer left the channel for the other 11. Firmware
+  counters recorded 28 accepted requests and 28 completed response waits.
 
 ## Board result, 2026-12-25
 
@@ -118,20 +118,20 @@ Review image, 60 s ELF sha256
 note records that hash and the symbols `_ebss` `0x20004f90`, `_stack_start`
 `0x20006800`, gap 6256 bytes. The saved run265 flash log is empty, and that
 note is timestamped before commit `6795ea6`. Those files do not show a
-rebuild or a flash verify after that commit. The gap is not a measured
-stack peak. run265 below used this image. A later commit stops the radio
-on a CRC-good oversize receive, so this hash is not that later image.
+rebuild or a flash verify after that commit. The gap is a link-time value.
+The local notes attribute run265 to this earlier image.
 
 The image after that stop change rebuilt as ELF sha256
 `c3dc88e18b5352bc1d553180f4525c667239fde202a2f38f3c3f0516f51301fe`.
 `_ebss` and `_stack_start` are unchanged, and the 6 KiB link assert passed.
 That image was not flashed.
 
-run265 on that image: CH592 counted 1 connection, 128 events, 15 received
-PDUs, 15 transmits, 0 late, 8 accepted scan requests, 8 finished scan
-responses, slot 62 = 23, slot 64 = 0, slot 61 = 0, close reason 8, duration
-3836271 us, stage 9. Slot 62 equals the 15 connection transmits plus the 8
-scan responses. The CH585 counted 1 connection and 1 disconnect. Close
+In run265, CH592 counted 1 connection, 128 events, 15 received
+PDUs, 15 connection response waits, 0 late, 8 accepted scan requests, 8
+finished scan response waits, slot 62 = 23, slot 64 = 0, slot 61 = 0,
+close reason 8, duration 3836271 µs, and stage 9. Slot 62 equals the 15
+connection response waits plus the 8 scan response waits. The CH585 counted
+1 connection and 1 disconnect. Close
 reason 8 is the supervision timeout. The run-limit terminate did not run.
 These are firmware counters, not an air capture.
 
@@ -141,7 +141,8 @@ connection waits.
 ## Limits
 
 - No GATT, no Android run, no 2M, no DLE.
-- Connection-event T_IFS still has only the two 148 us samples.
+- The two 148 µs connection-event T_IFS samples are from the historical
+  image. T_IFS was not measured on the 32-row image.
 - The run-limit terminate is host-tested through the shared API and has not
   closed a board connection.
 - advDelay was not measured as a distribution.
