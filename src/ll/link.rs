@@ -86,6 +86,8 @@ impl AclReply {
 // numbers are part of the acceptance tooling.
 const STAT_RX_ARM: usize = 6;
 const STAT_RX_DONE: usize = 7;
+// `receive` is shared with advertising windows; this total is not
+// connection-only.
 const STAT_CRC_ERR: usize = 8;
 const STAT_INVALID_PDU: usize = 9;
 const STAT_FIRST_ANCHOR: usize = 15;
@@ -1365,6 +1367,16 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // only airtime fact available (§4.5.1).
             let first = !s.conn.established();
             if !s.conn.on_rx_anchor_crc(packet.end, packet.air_len) {
+                host.trace(
+                    clock.now_us(),
+                    3,
+                    event,
+                    channel,
+                    header,
+                    packet.air_len,
+                    packet.end,
+                    0,
+                );
                 return match s.expiration(host, packet.end) {
                     Some(reason) => EventEnd::Close(reason),
                     None => EventEnd::Close(0x08),
@@ -1380,7 +1392,18 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // §4.5.6: a second consecutive CRC error closes the event without
             // another response.
             if consecutive_crc >= 2 {
-                if !radio.stop(clock) {
+                let stopped = radio.stop(clock);
+                host.trace(
+                    clock.now_us(),
+                    3,
+                    event,
+                    channel,
+                    header,
+                    packet.air_len,
+                    packet.end,
+                    0,
+                );
+                if !stopped {
                     return EventEnd::Stopped;
                 }
                 break;
@@ -1395,7 +1418,18 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 .end
                 .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
             // SAFETY: forwarded from this unsafe entry point's caller.
-            let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
+            let result = unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) };
+            host.trace(
+                clock.now_us(),
+                3,
+                event,
+                channel,
+                header,
+                packet.air_len,
+                packet.end,
+                u32::from(tx.0[0]),
+            );
+            let sent = match result {
                 TxResult::Sent => true,
                 TxResult::NotSent => false,
                 TxResult::Stopped => return EventEnd::Stopped,
@@ -1773,7 +1807,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             header,
             payload.len() as u8,
             packet.end,
-            u32::from(tx.0[0]),
+            u32::from(tx.0[0]) | (1 << 8) | (u32::from(sent) << 9),
         );
         if first_exchange {
             host.trace(

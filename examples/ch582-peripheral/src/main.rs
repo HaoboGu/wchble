@@ -1,19 +1,25 @@
 //! CH582 finite LE 1M peripheral: connection pump on the shared link engine.
-//! No HCI Host or GATT database is linked; this is a LinkRadio hardware test.
+//! The HCI bridge runs Trouble's minimal, unencrypted GATT server.
 #![no_std]
 #![no_main]
 
 use ch5xx_hal as hal;
 use core::cell::Cell;
-use hal::{rcc, time::Hertz};
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Waker};
+use hal::{
+    gpio::{Level, Output, Speed},
+    rcc,
+    time::Hertz,
+};
 use qingke_rt::entry;
 use static_cell::StaticCell;
 use wchble::crypto::{AesEngine, AesEngineError};
-use wchble::hci::connection::{ConnectionInfo, RadioRequest, TxAcl, TxTag};
-use wchble::hci::runner::LtkReply;
-use wchble::ll::adv::AdvState;
+use wchble::hci::link::{AesFromKey, LinkExtras, RunnerHost};
+use wchble::hci::SoftRunner;
 use wchble::ll::conn::{ConnectParams, PeripheralConnection};
-use wchble::ll::link::{self, AclReply, Control, LinkHost, RxResult, Session, X1Snapshot};
+use wchble::ll::link::{self, Control, LinkHost, RxResult, Session, X1Snapshot};
 use wchble::rf::family::ch583::{Ch583Radio, LLE_BASE};
 use wchble::rf::regs::{self, lle};
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
@@ -21,57 +27,83 @@ use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use {panic_halt as _, portable_atomic as _};
 
-mod upper;
+mod diagnostics;
+mod gatt;
+mod time_driver;
+
+use diagnostics::{get, inc, put, trace_at};
 
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RX: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static ADV: StaticCell<DmaBuf<64>> = StaticCell::new();
 static RSP: StaticCell<DmaBuf<64>> = StaticCell::new();
 static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
+static SOFT: StaticCell<SoftRunner> = StaticCell::new();
 
 #[no_mangle]
 #[used]
 pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") { 360 } else { 60 };
-#[no_mangle]
-static mut STATS: [u32; 65] = [0; 65];
-#[no_mangle]
-static mut TRACE: [u32; 64 * 8] = [0; 64 * 8];
 
-fn put(i: usize, v: u32) {
-    if i >= 65 {
-        return;
-    }
-    unsafe {
-        core::ptr::addr_of_mut!(STATS)
-            .cast::<u32>()
-            .add(i)
-            .write_volatile(v)
-    }
-}
-fn get(i: usize) -> u32 {
-    if i >= 65 {
-        return 0;
-    }
-    unsafe {
-        core::ptr::addr_of!(STATS)
-            .cast::<u32>()
-            .add(i)
-            .read_volatile()
-    }
-}
-fn inc(i: usize) {
-    put(i, get(i).wrapping_add(1));
-}
+const STAT_ADV_CRC_ERR: usize = 64;
+
 fn reg(base: usize, offset: usize) -> u32 {
     unsafe { regs::read(base, offset) }
 }
-fn park() -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
-}
 fn reached(now: u32, deadline: u32) -> bool {
     now.wrapping_sub(deadline) as i32 >= 0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LedState {
+    Advertising,
+    Connected,
+    Fault,
+    Complete,
+}
+
+struct StatusLed<'d> {
+    pin: Output<'d>,
+    state: Option<LedState>,
+    epoch: u32,
+    on: bool,
+}
+
+impl<'d> StatusLed<'d> {
+    fn new(pin: Output<'d>) -> Self {
+        Self {
+            pin,
+            state: None,
+            epoch: 0,
+            on: false,
+        }
+    }
+
+    fn update(&mut self, now: u32, state: LedState) {
+        if self.state != Some(state) {
+            self.state = Some(state);
+            self.epoch = now;
+        }
+        let elapsed = now.wrapping_sub(self.epoch);
+        let on = match state {
+            LedState::Advertising => elapsed % 2_000_000 < 100_000,
+            LedState::Connected => {
+                let phase = elapsed % 1_000_000;
+                phase < 80_000 || (200_000..280_000).contains(&phase)
+            }
+            LedState::Fault => {
+                let phase = elapsed % 1_000_000;
+                phase < 80_000
+                    || (160_000..240_000).contains(&phase)
+                    || (320_000..400_000).contains(&phase)
+            }
+            LedState::Complete => elapsed % 2_000_000 < 500_000,
+        };
+        if on != self.on {
+            self.pin
+                .set_level(if on { Level::Low } else { Level::High });
+            self.on = on;
+        }
+    }
 }
 
 struct Clock {
@@ -95,48 +127,30 @@ impl InstantUs for Clock {
     }
 }
 
-fn trace_at(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8, a: u32, b: u32) {
-    let count = get(39) as usize;
-    // 26 KiB SRAM: 32 opening rows plus a 32-row rolling tail.
-    let row = if count < 64 {
-        count
-    } else {
-        32 + (count - 64) % 32
-    };
-    let words = [
-        now_us,
-        kind,
-        u32::from(event),
-        u32::from(channel),
-        u32::from(header),
-        u32::from(len),
-        a,
-        b,
-    ];
-    for (i, word) in words.into_iter().enumerate() {
-        unsafe {
-            core::ptr::addr_of_mut!(TRACE)
-                .cast::<u32>()
-                .add(row * 8 + i)
-                .write_volatile(word);
-        }
-    }
-    put(39, (count + 1) as u32);
-    if count >= 64 {
-        inc(40);
-    }
-}
-
 fn trace(clock: &Clock, kind: u32, event: u16, channel: u8, header: u8, len: u8, a: u32, b: u32) {
     trace_at(clock.now_us(), kind, event, channel, header, len, a, b);
 }
 
+fn trace_word(bytes: &[u8]) -> u32 {
+    let mut word = [0; 4];
+    let len = bytes.len().min(word.len());
+    word[..len].copy_from_slice(&bytes[..len]);
+    u32::from_le_bytes(word)
+}
+
+fn fault_park(led: &mut StatusLed<'_>, clock: &Clock) -> ! {
+    loop {
+        led.update(clock.now_us(), LedState::Fault);
+        clock.delay_us(10_000);
+    }
+}
+
 /// A stop that does not confirm idle may leave DMA running, so park.
-fn stop(radio: &mut Ch583Radio, clock: &Clock) {
+fn stop(radio: &mut Ch583Radio, clock: &Clock, led: &mut StatusLed<'_>) {
     if !radio.stop(clock) {
         inc(22);
         put(2, 0xee);
-        park();
+        fault_park(led, clock);
     }
 }
 
@@ -144,50 +158,75 @@ fn stop(radio: &mut Ch583Radio, clock: &Clock) {
 /// running after a packet when a response is primed; the caller must stop it.
 #[link_section = ".highcode"]
 #[inline(never)]
-fn receive_adv(
+fn receive_adv<F: Future>(
     radio: &mut Ch583Radio,
     clock: &Clock,
+    soft: &mut SoftRunner,
+    mut app: Pin<&mut F>,
     rx: &mut DmaBuf<RX_DMA_MIN>,
+    channel: u8,
     until: u32,
     expires: u32,
+    led: &mut StatusLed<'_>,
 ) -> Option<link::Received> {
     let mut arm_times = [0; 2];
     // SAFETY: `rx` is a static DMA buffer. A miss after arm stops the engine.
     // An early miss, before the window is armed, does not. A packet leaves a
     // primed engine running; the caller stops it.
-    match unsafe {
-        link::receive(
-            radio,
+    let received = {
+        let idle_until = Cell::new(None);
+        let poll_app_in_gap = Cell::new(true);
+        let extras = Extra {
+            app: app.as_mut(),
             clock,
-            &mut P3Host { clock },
-            rx,
-            until,
-            expires,
-            700,
-            &mut arm_times,
-        )
-    } {
-        RxResult::Packet(packet) if packet.len <= 40 => Some(packet),
+            idle_until: &idle_until,
+            poll_app_in_gap: &poll_app_in_gap,
+        };
+        let mut host = RunnerHost::new(soft, extras);
+        unsafe {
+            link::receive(
+                radio,
+                clock,
+                &mut host,
+                rx,
+                until,
+                expires,
+                700,
+                &mut arm_times,
+            )
+        }
+    };
+    match received {
+        RxResult::Packet(packet) if packet.len <= 40 => {
+            if !packet.crc_ok {
+                inc(STAT_ADV_CRC_ERR);
+                trace_at(
+                    clock.now_us(),
+                    10,
+                    0,
+                    channel,
+                    rx.0[0],
+                    packet.air_len,
+                    packet.end,
+                    0,
+                );
+            }
+            Some(packet)
+        }
         RxResult::Packet(_) => {
             inc(9);
-            stop(radio, clock);
+            stop(radio, clock, led);
             None
         }
         RxResult::Missed => None,
         RxResult::Stopped => {
             inc(22);
             put(2, 0xee);
-            park();
+            fault_park(led, clock);
         }
     }
 }
 
-/// Legacy LL payload P3 accepts and answers with.
-const P3_PAYLOAD_LIMIT: usize = 27;
-/// P3 advertises no optional features, so the engine gates encryption/DLE.
-const P3_FEATURES: [u8; 8] = [0; 8];
-
-/// P3 never advertises LE Encryption, so the AES engine must stay unreachable.
 struct NoEncryption;
 
 impl AesEngine for NoEncryption {
@@ -196,45 +235,44 @@ impl AesEngine for NoEncryption {
     }
 }
 
-/// P3 has no HCI bridge: requests are answered from `upper::reply`; an
-/// unsupported or fragmented request terminates the link with 0x13.
-struct P3Host<'a> {
-    clock: &'a Clock,
+impl AesFromKey for NoEncryption {
+    fn from_key(_key: &[u8; 16]) -> Self {
+        Self
+    }
 }
 
-impl LinkHost for P3Host<'_> {
+struct Extra<'a, F: Future> {
+    app: Pin<&'a mut F>,
+    clock: &'a Clock,
+    idle_until: &'a Cell<Option<u32>>,
+    poll_app_in_gap: &'a Cell<bool>,
+}
+
+impl<F: Future> LinkExtras for Extra<'_, F> {
     type Aes = NoEncryption;
 
     fn local_features(&self) -> [u8; 8] {
-        P3_FEATURES
+        [0; 8]
     }
-    fn new_aes(&mut self, _key: &[u8; 16]) -> NoEncryption {
-        NoEncryption
-    }
-    fn fill_random(&mut self, out: &mut [u8]) {
-        // This host is Peripheral-only and never starts encryption.
-        out.fill(0);
-    }
-    fn take_encryption_request(&mut self) -> Option<wchble::hci::runner::EnableEncryption> {
-        None
-    }
-    fn take_connection_update(&mut self) -> Option<(u16, u16, u16, u16)> {
-        None
+
+    fn allows_feature_request(&self) -> bool {
+        false
     }
 
     fn stat_inc(&mut self, slot: usize) {
         inc(slot);
     }
+
     fn stat_put(&mut self, slot: usize, value: u32) {
         put(slot, value);
     }
+
     fn stat_get(&self, slot: usize) -> u32 {
         get(slot)
     }
-    fn note_tx_entry_late(&mut self) {
-        inc(64);
-    }
+
     fn sec_inc(&mut self, _slot: usize) {}
+
     fn sec_put(&mut self, _slot: usize, _value: u32) {}
 
     fn trace(
@@ -251,143 +289,147 @@ impl LinkHost for P3Host<'_> {
         trace_at(now_us, kind, event, channel, header, len, a, b);
     }
 
-    fn diag_acl_raw(&mut self, _llid: u8, _payload: &[u8], _ciphertext: bool) {}
-    fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {}
+    fn diag_acl_raw(&mut self, llid: u8, payload: &[u8], ciphertext: bool) {
+        if !ciphertext {
+            trace(
+                self.clock,
+                11,
+                get(51) as u16,
+                get(52) as u8,
+                llid,
+                payload.len() as u8,
+                trace_word(payload),
+                trace_word(payload.get(4..).unwrap_or_default()),
+            );
+        }
+    }
+
+    fn diag_acl_tx(&mut self, llid: u8, payload: &[u8]) {
+        trace(
+            self.clock,
+            12,
+            get(51) as u16,
+            get(52) as u8,
+            llid,
+            payload.len() as u8,
+            trace_word(payload),
+            trace_word(payload.get(4..).unwrap_or_default()),
+        );
+    }
+
+    fn diag_acl_plain(&mut self, llid: u8, payload: &[u8]) {
+        trace(
+            self.clock,
+            13,
+            get(51) as u16,
+            get(52) as u8,
+            llid,
+            payload.len() as u8,
+            trace_word(payload),
+            trace_word(payload.get(4..).unwrap_or_default()),
+        );
+    }
+
     fn diag_control_opcode(&mut self, _opcode: u8) {}
+
     fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
+
     fn note_rx_frame(&mut self, _len: usize) {}
+
     fn note_rx_oversize(&mut self) {}
+
     fn note_start_req_queued(&mut self) {}
+
     fn note_start_rsp_queued(&mut self) {}
+
     fn diag_skipped_event(&mut self) {}
-
-    fn can_receive_acl(&mut self, _llid: u8, len: usize) -> bool {
-        len <= P3_PAYLOAD_LIMIT
-    }
-    fn receive_acl(&mut self, _llid: u8, _payload: &[u8]) -> bool {
-        // The request side effect already ran in `acl_reply`.
-        true
-    }
-    fn take_tx_acl(&mut self) -> Option<TxAcl> {
-        None
-    }
-    fn ack_tx(&mut self, _tag: TxTag) -> bool {
-        true
-    }
-
-    // Between packet end and the scheduled response: keep it in RAM.
-    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
-    #[inline(never)]
-    fn acl_reply(&mut self, llid: u8, payload: &[u8]) -> Option<AclReply> {
-        if llid != 2 {
-            // A non-empty continuation fragment is not an L2CAP packet.
-            return Some(AclReply::terminate(0x13));
-        }
-        let mut out = [0u8; P3_PAYLOAD_LIMIT];
-        match upper::reply(payload, &mut out) {
-            Ok(len) => AclReply::new(2, &out[..len]),
-            Err(()) => Some(AclReply::terminate(0x13)),
-        }
-    }
-    fn rx_payload_limit(&self) -> usize {
-        P3_PAYLOAD_LIMIT
-    }
-    fn rx_capture_timeout_us(&self) -> Option<u32> {
-        Some(700)
-    }
-    fn rx_rearm_window_us(&self) -> Option<u32> {
-        Some(500)
-    }
-    fn allows_feature_request(&self) -> bool {
-        false
-    }
-    fn establishment_event_limit(&self) -> Option<u16> {
-        Some(6)
-    }
-
-    fn is_connected(&self) -> bool {
-        true
-    }
-    fn publish_connection(&mut self, _info: &mut ConnectionInfo) -> bool {
-        true
-    }
-    fn disable_adv(&mut self) {}
-    fn connection_closed(&mut self, _reason: u8) {}
-    fn encryption_change(&mut self, _handle: u16, _status: u8, _enabled: u8) {}
-    fn connection_updated(
-        &mut self,
-        _status: u8,
-        _interval: u16,
-        _latency: u16,
-        _timeout: u16,
-    ) -> bool {
-        true
-    }
-    fn data_length_change(&mut self, _a: u16, _b: u16, _c: u16, _d: u16) -> bool {
-        true
-    }
-
-    fn take_ltk_reply(&mut self) -> Option<LtkReply> {
-        None
-    }
-    fn push_ltk_request(&mut self, _rand: [u8; 8], _ediv: u16) -> bool {
-        false
-    }
-    fn take_data_length_request(&mut self) -> Option<(u16, u16)> {
-        None
-    }
 
     fn publish_x1(&mut self, _snapshot: &X1Snapshot) {}
 
-    fn idle_gap(&mut self, _deadline: u32, until: u32) {
-        // The outer loop re-enters `step`; spin like the old inner wait.
-        while !reached(self.clock.now_us(), until) {
-            core::hint::spin_loop();
+    fn idle_gap(&mut self, soft: &mut SoftRunner, _deadline: u32, until: u32) {
+        if self.poll_app_in_gap.get() {
+            poll_idle(soft, self.app.as_mut(), self.clock, until);
+        } else {
+            self.idle_until.set(Some(until));
         }
     }
-    fn after_close(&mut self) {}
-    fn on_reset(&mut self) {}
+
+    fn after_close(&mut self, _soft: &mut SoftRunner) {}
+
     fn on_disconnect_request(&mut self, _reason: u8) {}
-    fn pre_iteration(&mut self) {}
-    fn take_radio_request(&mut self) -> Option<RadioRequest> {
-        None
+
+    fn pre_iteration(&mut self) {
+        time_driver::advance(self.clock.now_us());
+    }
+}
+
+fn poll_idle<F: Future>(soft: &mut SoftRunner, mut future: Pin<&mut F>, clock: &Clock, until: u32) {
+    for _ in 0..4 {
+        time_driver::advance(clock.now_us());
+        let before = clock.now_us();
+        if reached(before.wrapping_add(2_000), until) {
+            break;
+        }
+        soft.pump_once();
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = future.as_mut().poll(&mut cx);
+        if reached(clock.now_us(), until) {
+            break;
+        }
+    }
+}
+
+#[inline(never)]
+fn init_soft() -> &'static mut SoftRunner {
+    let dst = SOFT.uninit().as_mut_ptr();
+    // SAFETY: StaticCell provides unique, uninitialized writable storage here.
+    unsafe {
+        SoftRunner::new_in_place(dst);
+        &mut *dst
     }
 }
 
 #[link_section = ".highcode"]
 #[inline(never)]
-fn run_connection(
+fn run_connection<F: Future>(
     radio: &mut Ch583Radio,
     clock: &Clock,
+    soft: &mut SoftRunner,
+    mut app: Pin<&mut F>,
     rx: &mut DmaBuf<RX_DMA_MIN>,
     tx: &mut DmaBuf<MAX_PDU>,
     params: ConnectParams,
     end: u32,
     finish: u32,
+    led: &mut StatusLed<'_>,
 ) {
     let began = clock.now_us();
-    let mut host = P3Host { clock };
-    let mut session = Session::new(params, false, end, began, [0; 12], P3_FEATURES);
+    let chsel = soft.ll.adv.chsel;
+    let idle_until = Cell::new(None);
+    let poll_app_in_gap = Cell::new(false);
+    let extras = Extra {
+        app: app.as_mut(),
+        clock,
+        idle_until: &idle_until,
+        poll_app_in_gap: &poll_app_in_gap,
+    };
+    let mut host = RunnerHost::new(soft, extras);
+    let mut session = Session::new(params, chsel, end, began, [0; 12], [0; 8]);
     radio.set_aa_crc(params.access_addr, params.crc_init);
     put(2, 3);
     put(37, 0);
-    // A late entry must not wrap the budget into a near-2^32 us window.
-    if reached(began, finish) {
-        if !link::close_session(&mut host, radio, clock, &session, 0x16) {
-            inc(22);
-            put(2, 0xee);
-            park();
-        }
-        put(2, 2);
-        return;
-    }
-    // Reserve one T_terminate before the run limit. The peer sees 0x13 and
-    // the local close reports 0x16.
-    let budget = finish.wrapping_sub(began);
+    // An expired run budget must not wrap into a near-2^32 us window. Pass a
+    // zero remainder so the scheduler still reserves a full T_terminate.
+    let budget = if reached(began, finish) {
+        0
+    } else {
+        finish.wrapping_sub(began)
+    };
     let (terminate_at, finish) =
         link::budget_schedule(began, budget, params.timeout, params.interval);
     let mut terminating = false;
     loop {
+        led.update(clock.now_us(), LedState::Connected);
         if !terminating && reached(clock.now_us(), terminate_at) {
             session.request_owner_terminate(&mut host, clock.now_us());
             terminating = true;
@@ -395,7 +437,18 @@ fn run_connection(
         }
         // SAFETY: rx/tx are static cells; StopTimeout parks without reuse.
         match unsafe { link::step_budget(&mut session, &mut host, radio, clock, rx, tx, finish) } {
-            Control::Continue => {}
+            Control::Continue => {
+                if let Some(mut until) = idle_until.take() {
+                    if !terminating && reached(until, terminate_at) {
+                        until = terminate_at;
+                    }
+                    // Re-enter the callback only after the deeper LL stack
+                    // has unwound, and keep the real RF deadline.
+                    poll_app_in_gap.set(true);
+                    host.idle_gap(until, until);
+                    poll_app_in_gap.set(false);
+                }
+            }
             Control::Closed(_) | Control::Reset => {
                 put(2, 2);
                 return;
@@ -405,7 +458,7 @@ fn run_connection(
                 if !link::close_session(&mut host, radio, clock, &session, 0x16) {
                     inc(22);
                     put(2, 0xee);
-                    park();
+                    fault_park(led, clock);
                 }
                 put(2, 2);
                 return;
@@ -413,7 +466,7 @@ fn run_connection(
             Control::StopTimeout => {
                 inc(22);
                 put(2, 0xee);
-                park();
+                fault_park(led, clock);
             }
         }
     }
@@ -422,23 +475,44 @@ fn run_connection(
 /// Advertising stays in RAM: a flash-resident loop missed the CONNECT_IND.
 #[inline(never)]
 #[link_section = ".highcode"]
-fn advertise(
+fn advertise<F: Future>(
     radio: &mut Ch583Radio,
     clock: &Clock,
-    adv: &AdvState,
-    adv_buf: &DmaBuf<64>,
-    adv_len: usize,
-    rsp_buf: &DmaBuf<64>,
-    rsp_len: usize,
+    soft: &mut SoftRunner,
+    mut app: Pin<&mut F>,
+    adv_buf: &mut DmaBuf<64>,
+    rsp_buf: &mut DmaBuf<64>,
     rx: &mut DmaBuf<RX_DMA_MIN>,
     data_buf: &mut DmaBuf<MAX_PDU>,
     finish: u32,
+    led: &mut StatusLed<'_>,
 ) {
     let mut rng = clock.now_us() | 1;
     while !reached(clock.now_us(), finish) {
+        led.update(clock.now_us(), LedState::Advertising);
+        let Some(adv_len) = soft.build_adv_pdu(&mut adv_buf.0) else {
+            poll_idle(
+                soft,
+                app.as_mut(),
+                clock,
+                clock.now_us().wrapping_add(5_000),
+            );
+            continue;
+        };
+        let Some(rsp_len) = soft.ll.adv.build_scan_rsp(&mut rsp_buf.0) else {
+            inc(63);
+            put(2, 0xe3);
+            fault_park(led, clock);
+        };
+        let own_addr = soft.ll.adv.own_addr;
+        let random_addr = soft.ll.adv.random_addr;
+        let channel_map = soft.ll.adv.channel_map;
         let event_start = clock.now_us();
         radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-        for channel in adv.channels() {
+        for channel in [37u8, 38, 39] {
+            if channel_map & (1 << (channel - 37)) == 0 {
+                continue;
+            }
             if reached(clock.now_us(), finish) {
                 break;
             }
@@ -448,25 +522,31 @@ fn advertise(
             // the engine on error; the frame only has to live for the call.
             if unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 10_000, None) }.is_err() {
                 inc(5);
-                stop(radio, clock);
+                stop(radio, clock, led);
                 continue;
             }
             inc(4);
-            // The LLE answers an RX here by itself at T_IFS from the TX DMA pointer.
-            // SAFETY: `rsp_buf` is static and not written after setup.
-            unsafe { radio.prime_response(&rsp_buf.0[..rsp_len]) };
-            let Some(packet) =
-                receive_adv(radio, clock, rx, clock.now_us().wrapping_add(600), finish)
-            else {
+            let Some(packet) = receive_adv(
+                radio,
+                clock,
+                soft,
+                app.as_mut(),
+                rx,
+                channel,
+                clock.now_us().wrapping_add(600),
+                finish,
+                led,
+            ) else {
                 continue;
             };
             let pdu = &rx.0[..packet.len];
-            if adv.validate_scan_req(pdu, packet.crc_ok) {
+            if soft.ll.adv.validate_scan_req(pdu, packet.crc_ok) {
                 inc(10);
-                // The LLE is already sending the primed SCAN_RSP; wait for it to
-                // finish before the stop.
+                // CH583 sends this in software, so allow the backend's TX setup
+                // lead before its scheduled start.
+                let start = packet.end.wrapping_add(radio.response_lead_us());
                 // SAFETY: `rsp_buf` is static and unchanged.
-                match unsafe { radio.respond(clock, &rsp_buf.0[..rsp_len], packet.end) } {
+                match unsafe { radio.respond(clock, &rsp_buf.0[..rsp_len], start) } {
                     Ok(()) => {
                         inc(11);
                         if radio.response_unconfirmed() {
@@ -475,11 +555,11 @@ fn advertise(
                     }
                     Err(_) => inc(12),
                 }
-                stop(radio, clock);
+                stop(radio, clock, led);
             } else if pdu[0] & 0x0f == 5 {
-                stop(radio, clock);
+                stop(radio, clock, led);
                 inc(13);
-                match ConnectParams::parse(pdu, packet.crc_ok, adv.own_addr, adv.random_addr) {
+                match ConnectParams::parse(pdu, packet.crc_ok, own_addr, random_addr) {
                     Ok(params) => {
                         inc(14);
                         put(45, u32::from(params.interval));
@@ -503,14 +583,25 @@ fn advertise(
                             params.access_addr,
                             packet.end,
                         );
-                        run_connection(radio, clock, rx, data_buf, params, packet.end, finish);
-                        stop(radio, clock);
+                        run_connection(
+                            radio,
+                            clock,
+                            soft,
+                            app.as_mut(),
+                            rx,
+                            data_buf,
+                            params,
+                            packet.end,
+                            finish,
+                            led,
+                        );
+                        stop(radio, clock, led);
                         radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
                         break;
                     }
                     Err(error) => {
                         inc(9);
-                        stop(radio, clock);
+                        stop(radio, clock, led);
                         trace(
                             clock,
                             2,
@@ -525,28 +616,31 @@ fn advertise(
                 }
             } else {
                 inc(9);
-                stop(radio, clock);
+                stop(radio, clock, led);
             }
         }
         rng ^= rng << 13;
         rng ^= rng >> 17;
         rng ^= rng << 5;
-        let next = event_start.wrapping_add(adv.event_interval_us(rng as u16));
+        let interval_us = soft.adv_interval_us() + rng % 10_001;
+        let next = event_start.wrapping_add(interval_us);
         while !reached(clock.now_us(), next) && !reached(clock.now_us(), finish) {
-            core::hint::spin_loop();
+            poll_idle(soft, app.as_mut(), clock, next);
         }
     }
 }
 
 #[entry]
 fn main() -> ! {
-    let _p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
+    let p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
+    let mut led = StatusLed::new(Output::new(p.PB4, Level::High, Speed::Low));
     // HSE/PLL nominal is more accurate than the RC-referenced delay estimate.
     let hz = hal::rcc::clocks().sysclk.0;
     let clock = Clock {
         ticks: Cell::new(ExtendingTicks::new(hal::pac::SYSTICK.cntl().read().cntl())),
         rate: TickRate::new(hz).unwrap(),
     };
+    diagnostics::init();
     put(0, 0x4335_3832);
     put(1, 1);
     put(2, 1);
@@ -556,45 +650,45 @@ fn main() -> ! {
     let adv_buf = ADV.init(DmaBuf::zeroed());
     let rsp_buf = RSP.init(DmaBuf::zeroed());
     let data_buf = DATA.init(DmaBuf::zeroed());
-    let mut adv = AdvState {
-        enabled: true,
-        own_addr: [0x82, 0, 0, 0xee, 0xff, 0xc1],
-        ..AdvState::default()
-    };
-    adv.set_adv_data(
-        14,
-        &[
-            2, 1, 6, 10, 9, b'w', b'c', b'h', b'5', b'8', b'2', b'-', b'p', b'3',
-        ],
-    );
-    adv.set_scan_rsp(
-        11,
-        &[10, 9, b'w', b'c', b'h', b'5', b'8', b'2', b'-', b'p', b'3'],
-    );
-    let adv_len = adv.build_adv_ind(&mut adv_buf.0).unwrap();
-    let rsp_len = adv.build_scan_rsp(&mut rsp_buf.0).unwrap();
     let mut radio = new_radio_with_dma(&mut scratch.0).unwrap();
     if radio.init(&clock).is_err() {
         put(2, 0xe1);
-        park();
+        fault_park(&mut led, &clock);
     }
     radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
-    stop(&mut radio, &clock);
+    stop(&mut radio, &clock, &mut led);
     clock.delay_us(500_000);
+    let controller = wchble::hci::new();
+    let mut soft = init_soft();
+    soft.set_le_features([0; 8]);
+    let mut app = core::pin::pin!(gatt::run(controller));
     // The runner reads this same retained ELF constant before touching a probe.
     let budget = *core::hint::black_box(&RUN_SECONDS) * 1_000_000;
     let started = clock.now_us();
     let finish = started.wrapping_add(budget);
     put(2, 2);
-    // advDelay (Core 5.4 Vol 6 Part B 4.4.2.2.1): 0-10 ms per event, from a
-    // xorshift seeded by the clock; the interval counts from the event start.
+    // The Host configures advertising; the radio owner keeps the 0-10 ms
+    // advDelay and event schedule outside its critical RX/TX response path.
     advertise(
-        &mut radio, &clock, &adv, adv_buf, adv_len, rsp_buf, rsp_len, rx, data_buf, finish,
+        &mut radio,
+        &clock,
+        &mut soft,
+        app.as_mut(),
+        adv_buf,
+        rsp_buf,
+        rx,
+        data_buf,
+        finish,
+        &mut led,
     );
-    stop(&mut radio, &clock);
+    stop(&mut radio, &clock, &mut led);
     put(32, clock.now_us().wrapping_sub(started));
     put(33, reg(LLE_BASE, lle::CMD));
     put(34, reg(LLE_BASE, lle::MODE));
     put(2, 9);
-    park();
+    diagnostics::complete();
+    loop {
+        led.update(clock.now_us(), LedState::Complete);
+        clock.delay_us(10_000);
+    }
 }

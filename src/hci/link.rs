@@ -25,6 +25,10 @@ pub trait LinkExtras {
     type Aes: AesFromKey;
 
     fn local_features(&self) -> [u8; 8];
+    /// Whether this peripheral may initiate an LL feature exchange.
+    fn allows_feature_request(&self) -> bool {
+        true
+    }
 
     fn stat_inc(&mut self, slot: usize);
     fn stat_put(&mut self, slot: usize, value: u32);
@@ -180,6 +184,9 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
 
     fn local_features(&self) -> [u8; 8] {
         self.extras.local_features()
+    }
+    fn allows_feature_request(&self) -> bool {
+        self.extras.allows_feature_request()
     }
 
     fn new_aes(&mut self, key: &[u8; 16]) -> X::Aes {
@@ -515,6 +522,7 @@ mod tests {
     struct Counters {
         stats: [u32; 64],
         sec: [u32; 16],
+        feature_request_allowed: bool,
     }
 
     /// Minimal extras: stats plus a clock advanced by the idle gap.
@@ -532,6 +540,9 @@ mod tests {
                 crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
                 crate::ll::ctrl::FEATURE_LE_CSA2,
             ])
+        }
+        fn allows_feature_request(&self) -> bool {
+            self.counters.borrow().feature_request_allowed
         }
 
         fn stat_inc(&mut self, slot: usize) {
@@ -599,6 +610,7 @@ mod tests {
             let counters = Rc::new(core::cell::RefCell::new(Counters {
                 stats: [0; 64],
                 sec: [0; 16],
+                feature_request_allowed: true,
             }));
             let now = clock.handle();
             let closes = Rc::new(Cell::new(0));
@@ -668,6 +680,16 @@ mod tests {
         assert_eq!(b.event(), EventEnd::Continue);
         assert!(b.soft.bridge.is_connected());
         assert_eq!(b.stat(16), 1, "one event ran");
+    }
+
+    #[test]
+    fn runner_uses_example_feature_request_policy() {
+        let _serial = serial();
+        let mut b = Bench::new();
+        b.counters.borrow_mut().feature_request_allowed = false;
+        let extras = b.extras();
+        let host = RunnerHost::new(&mut b.soft, extras);
+        assert!(!host.allows_feature_request());
     }
 
     #[test]
@@ -835,6 +857,7 @@ mod tests {
         let counters = Rc::new(core::cell::RefCell::new(Counters {
             stats: [0; 64],
             sec: [0; 16],
+            feature_request_allowed: true,
         }));
         let now = clock.handle();
         let closes = Rc::new(Cell::new(0));
@@ -980,6 +1003,7 @@ mod tests {
         let counters = Rc::new(core::cell::RefCell::new(Counters {
             stats: [0; 64],
             sec: [0; 16],
+            feature_request_allowed: true,
         }));
         let now = Rc::new(Cell::new(0u32));
         let closes = Rc::new(Cell::new(0));

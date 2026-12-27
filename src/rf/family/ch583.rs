@@ -672,6 +672,12 @@ impl Radio for Ch583Radio {
 }
 
 impl LinkRadio for Ch583Radio {
+    fn response_lead_us(&self) -> u32 {
+        // On CH582M, a 120 µs command delay measured 156 µs from the end
+        // of SCAN_REQ to the start of SCAN_RSP. Allow for RX/TX latency.
+        114
+    }
+
     fn clear_rx_status(&mut self) {
         unsafe {
             let status = regs::read(LLE_BASE, lle::IRQSTAT);

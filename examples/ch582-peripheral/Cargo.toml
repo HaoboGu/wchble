@@ -18,11 +18,27 @@ ch5xx-hal = { path = "../../../ch5xx-hal", features = [
     "memory-x",
     "highcode",
 ], default-features = false }
-wchble = { path = "../..", features = ["ch583", "controller"] }
+# The fixture uses legacy 27-byte LL data packets. Use the smaller HCI
+# transport to reserve SRAM and system stack for Trouble and the LL pump.
+wchble = { path = "../..", features = ["ch583", "controller", "small-ram", "hci-packet-128"] }
 qingke-rt = { version = "0.8.4", features = ["highcode"] }
 panic-halt = "1.0"
 static_cell = "2.1"
 portable-atomic = { version = "1.11", features = ["critical-section"] }
+# Keep the P2 Host aligned with the CH585 Trouble example's pinned local checkout.
+trouble-host = { path = "../../../trouble/host", default-features = false, features = [
+    "peripheral",
+    "gatt",
+    "default-packet-pool",
+    "default-packet-pool-mtu-27",
+] }
+embassy-sync = { version = "0.8", default-features = false }
+embassy-futures = "0.1"
+embassy-time = { version = "0.5", default-features = false, features = [
+    "tick-hz-1_000_000",
+] }
+embassy-time-driver = "0.2"
+critical-section = "1.2"
 
 [profile.release]
 strip = false

@@ -262,6 +262,7 @@ struct RecHost {
     stats: [u32; 64],
     features: [u8; 8],
     sec: [u32; 16],
+    traces: Vec<(u32, u8, u32)>,
     log: Vec<&'static str>,
     connections: u32,
     closes: Vec<u8>,
@@ -319,6 +320,7 @@ impl RecHost {
                 crate::ll::ctrl::FEATURE_LE_CSA2,
             ]),
             sec: [0; 16],
+            traces: Vec::new(),
             log: Vec::new(),
             connections: 0,
             closes: Vec::new(),
@@ -407,14 +409,15 @@ impl LinkHost for RecHost {
     fn trace(
         &mut self,
         _now_us: u32,
-        _kind: u32,
+        kind: u32,
         _event: u16,
         _channel: u8,
-        _header: u8,
+        header: u8,
         _len: u8,
         _a: u32,
-        _b: u32,
+        b: u32,
     ) {
+        self.traces.push((kind, header, b));
     }
 
     fn diag_acl_raw(&mut self, llid: u8, payload: &[u8], ciphertext: bool) {
@@ -739,6 +742,14 @@ fn crc_only_establishes_then_supervision_closes_once_in_order() {
     let mut h = Harness::new();
     h.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
     assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let (_, header, crc_trace) = h
+        .host
+        .traces
+        .iter()
+        .find(|(kind, _, _)| *kind == 3)
+        .expect("CRC-bad RX should be recorded");
+    assert_eq!(*header, 0x01);
+    assert_eq!(crc_trace & 0x100, 0, "bad CRC bit is clear");
     // Matching AA establishes the link and the Host learns about it once.
     assert_eq!(h.host.connections, 1);
     assert!(h.host.connected);
@@ -773,12 +784,35 @@ fn crc_only_establishes_then_supervision_closes_once_in_order() {
 }
 
 #[test]
+fn trace_marks_crc_good_rx() {
+    let mut h = Harness::new();
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    let (_, _, crc_trace) = h
+        .host
+        .traces
+        .iter()
+        .find(|(kind, _, _)| *kind == 3)
+        .expect("CRC-good RX should be recorded");
+    assert_ne!(crc_trace & 0x100, 0, "good CRC bit is set");
+}
+
+#[test]
 fn two_bad_crc_frames_close_the_event_after_one_response() {
     let mut h = Harness::new();
     h.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
     h.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(h.radio.sent.len(), 1, "second bad CRC gets no response");
+    let crc_traces: Vec<_> = h
+        .host
+        .traces
+        .iter()
+        .filter(|(kind, _, _)| *kind == 3)
+        .collect();
+    assert_eq!(crc_traces.len(), 2, "both bad RX packets are recorded");
+    assert!(crc_traces.iter().all(|(_, _, b)| b & 0x100 == 0));
     assert_eq!(h.host.connections, 1);
     assert_eq!(h.host.closes.len(), 0, "the event ends, the link stays");
 }
@@ -1973,6 +2007,10 @@ fn an_encrypted_owner_terminate_freezes_its_reason_when_the_pdu_is_built() {
 fn a_short_budget_is_stretched_to_one_full_t_terminate() {
     let (timeout, interval) = (500u16, 24u16); // 5 s, 30 ms
     let window = 5_000_000 + 4 * 30_000;
+    // An already-expired outer run budget still needs a close window.
+    let (at, finish) = super::budget_schedule(1_000, 0, timeout, interval);
+    assert_eq!(finish.wrapping_sub(at), window);
+    assert_eq!(at, 1_000);
     // A 1 s diagnostic budget would cut the handshake off: stretch it.
     let (at, finish) = super::budget_schedule(1_000, 1_000_000, timeout, interval);
     assert_eq!(finish.wrapping_sub(at), window);
@@ -2228,7 +2266,8 @@ fn a_remote_terminate_drops_a_held_reply_and_closes() {
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Close(0x13));
     assert_eq!(h.radio.sent.len(), 1, "only the acknowledge PDU");
-    assert_eq!(h.radio.sent[0][0] & 3, 1, "empty PDU, not the reply");
+    assert_eq!(h.radio.sent[0][..2], [0x05, 0], "empty PDU with NESN 1");
+    assert!(h.host.traces.contains(&(3, 0x03, 0x305)));
     assert!(h.session.pending_acl_reply.is_none());
 }
 
@@ -2243,6 +2282,7 @@ fn a_remote_terminate_survives_a_late_ack() {
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0, "not acknowledged yet");
+    assert!(h.host.traces.contains(&(3, 0x03, 0x105)));
 
     // The first event left its spare window queued; start this event clean.
     h.radio.windows.clear();
