@@ -1787,7 +1787,7 @@ fixture's fixed 600 µs single-AUX case.
   misses (1M) and 176 / 0 (2M), interval 128 and HCI 0x0d
   `Periodic_Advertising_Interval=128`. All four matched the 128-byte X2a marker
   with zero arm/command/stop errors and zero dropped reports; smoke images were
-  restored with verify. CI passed 21/21 (host tests and firmware links).
+  restored with verify. CI passed 23/23 (host tests and firmware links).
   Evidence: `examples/ch592-ext-scan/README.md` and local
   `local-docs/results/ch592-ext-scan-20261228/observations.md`.
 - [ ] **CH592 extended-scan remaining scope.** Active `AUX_SCAN_REQ`,
