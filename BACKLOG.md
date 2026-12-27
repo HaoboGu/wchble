@@ -1777,9 +1777,18 @@ fixture's fixed 600 µs single-AUX case.
   0x0f payload matched. Evidence:
   `local-docs/results/ch32v208-parity-20261216/ext-scan/`.
 - [ ] **CH592 connect-only peripheral residuals.** `examples/ch592-peripheral` advertises, answers `SCAN_REQ`, and has closed connections in firmware counters. Connection-event T_IFS still has only two 148 us air samples from an earlier image, most events were empty in the 2026-12-25 run, and the run-limit terminate has not closed a board connection. See `examples/ch592-peripheral/README.md`. The separate Host image `examples/ch592-trouble-adv` is now LE 1M GATT board-verified (PR #67); its unverified 2M/DLE/secure/central/long-run scope is in that example README.
-- [ ] **CH592/CH573 extended scanning are code-only.** They share the
-  controller code but have no extended-scan example or board run; do not infer
-  capability from the shared path or the V208 result.
+- [ ] **CH592 extended-scan parity is code-only (2026-12-28).**
+  `examples/ch592-ext-scan` ports the Phase 2 raw-HCI scanner (0x2041/0x2042,
+  AuxPtr follow, 0x0d report decode, optional sync) to `Ch592Radio`; CI links
+  both feature configurations and runs the shared host tests, including the new
+  `Periodic_Advertising_Interval` report assertion. No CH592 board round has
+  been authorized or run: arm/follow timing, 1M/2M AUX reception, sync on air
+  and runtime stack headroom remain unverified. Do not infer capability from
+  the shared controller or the CH585/V208 results.
+  See `examples/ch592-ext-scan/README.md`.
+- [ ] **CH573 extended scanning is code-only.** It shares the controller code
+  but has no extended-scan example or board run; do not infer capability from
+  the shared path or the V208 result.
 
 ## Periodic advertising + SYNC — capability-parity Phase 3 (2026-12-12)
 
