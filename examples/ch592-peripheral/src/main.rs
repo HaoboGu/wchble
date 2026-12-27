@@ -33,8 +33,12 @@ static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") { 360 } else { 60 };
 #[no_mangle]
 static mut STATS: [u32; 65] = [0; 65];
+const TRACE_HEAD_ROWS: usize = 16;
+const TRACE_TAIL_ROWS: usize = 16;
+const TRACE_ROWS: usize = TRACE_HEAD_ROWS + TRACE_TAIL_ROWS;
+const TRACE_WORDS: usize = 8;
 #[no_mangle]
-static mut TRACE: [u32; 64 * 8] = [0; 64 * 8];
+static mut TRACE: [u32; TRACE_ROWS * TRACE_WORDS] = [0; TRACE_ROWS * TRACE_WORDS];
 
 fn put(i: usize, v: u32) {
     if i >= 65 {
@@ -96,11 +100,11 @@ impl InstantUs for Clock {
 
 fn trace_at(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8, a: u32, b: u32) {
     let count = get(39) as usize;
-    // 26 KiB SRAM: 32 opening rows plus a 32-row rolling tail.
-    let row = if count < 64 {
+    // Keep the opening rows and roll over only the tail.
+    let row = if count < TRACE_ROWS {
         count
     } else {
-        32 + (count - 64) % 32
+        TRACE_HEAD_ROWS + (count - TRACE_ROWS) % TRACE_TAIL_ROWS
     };
     let words = [
         now_us,
@@ -116,12 +120,12 @@ fn trace_at(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8
         unsafe {
             core::ptr::addr_of_mut!(TRACE)
                 .cast::<u32>()
-                .add(row * 8 + i)
+                .add(row * TRACE_WORDS + i)
                 .write_volatile(word);
         }
     }
     put(39, (count + 1) as u32);
-    if count >= 64 {
+    if count >= TRACE_ROWS {
         inc(40);
     }
 }

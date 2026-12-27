@@ -15,11 +15,13 @@ RAM. A flash-resident advertising loop missed `CONNECT_IND`. `memcpy` and
 `memset` are placed in RAM by `ram-mem.x`.
 
 `opt-level = "s"` is required to link; `opt-level = 3` overflowed SRAM by
-6536 bytes of `.bss` in the 2026-12-22 build. The link fails if
-`_stack_start - _ebss` is under 6 KiB. The measured connection frames sum to
-4288 bytes, so a 4 KiB floor was below that sum. `build.rs` passes
-`ram-mem.x` before `link.x`. On this toolchain the link succeeded with this
-ASSERT.
+6536 bytes of `.bss` in the 2026-12-22 build. The link requires at least
+6 KiB between `_ebss` and `_stack_start`. The measured connection frames
+sum to 4288 bytes. With Rust 1.95.0, `cc49cc7` left 5464 bytes with the
+64-row trace. Reducing the trace to 32 rows frees 1024 bytes and leaves
+6488 bytes with the same assertion and radio code. This is the stack
+space available at link time. `build.rs` passes `ram-mem.x` before
+`link.x`.
 
 ## Build and run
 
@@ -46,6 +48,10 @@ valid `SCAN_REQ` frames. Slot 61 counts run-limit terminate requests. Slot
 connection responses rejected as late when entry to `transmit` was more than
 150 µs after the RX end. Slot 47 is the channel map and slot 63 is
 `STAT_BRIDGE_FAIL`.
+
+`TRACE` keeps the first 16 rows and the latest 16 subsequent rows. Each row
+still holds eight 32-bit words. `STATS[39]` counts rows written and
+`STATS[40]` counts tail overwrites.
 
 Read the block after the image parks. Reads on a running board can freeze
 advertising, and reset clears the block. The address is build-specific.
