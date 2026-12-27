@@ -575,13 +575,13 @@ impl Privacy {
         })
     }
 
-    /// CONNECT_IND gate. Policy 0 accepts and defers; policy 2 decides here.
+    /// CONNECT_IND gate. Policies 0 and 1 accept and defer; policy 2 filters
+    /// connections here.
     pub fn admit(&mut self, address: [u8; 6], random: bool) -> bool {
         let rpa = random && is_resolvable(address);
         if self.adv_filter_policy != 2 {
-            // FAL is not used, but a policy value we do not filter on must not
-            // silently become "unfiltered" either; values 1/3 are rejected at
-            // Set Advertising Parameters.
+            // Policies 0 and 1 do not use the FAL for connection requests.
+            // The HCI runner rejects policy 3.
             if !rpa && self.blocks_identity(u8::from(random), address) {
                 self.stats.rejected_mode = self.stats.rejected_mode.wrapping_add(1);
                 self.pending = None;

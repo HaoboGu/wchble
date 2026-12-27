@@ -77,8 +77,9 @@ pub trait Radio {
     /// - `Ok`: the DMA has completed; the borrow may end.
     /// - `Err(Late)`: no transmission started; no DMA is in flight, but
     ///   `TXBUFPTR` may still name `frame` until the next call.
-    /// - Any other error: a transmission may have started and the LLE may
-    ///   still be reading `frame` (or a TX bounce inside the radio); keep
+    /// - `Err(InvalidState | Unsupported)`: this frame was rejected before TX.
+    /// - `Err(Timeout | Busy)`: a transmission may have started and the LLE
+    ///   may still be reading `frame` (or a TX bounce inside the radio); keep
     ///   both at the same address until `stop` confirms idle, and do not
     ///   reuse, move or drop the radio otherwise.
     unsafe fn tx_basic<T: InstantUs>(
@@ -96,7 +97,10 @@ pub trait Radio {
     /// The backend DMAs through `rxbuf` after this call returns. The caller
     /// must keep `rxbuf` valid and exclusively owned until the window completes
     /// (the ISR, or a poll-driven backend's poll hook, observes
-    /// `RX_DONE`/`CLEAR_ARM`) or the engine has been shut down.
+    /// `RX_DONE`/`CLEAR_ARM`) or the engine has been shut down. Keep the radio
+    /// at the same address while the engine can access its DMA storage.
+    /// If the engine remains active after RX, keep both the radio and its
+    /// buffers in place until idle is confirmed or the device resets.
     ///
     /// Re-arming while a window is still armed is allowed only while the old
     /// buffer is still live: the implementation force-stops the old window,
@@ -133,6 +137,13 @@ pub struct RxState {
     pub crc_ok: bool,
     /// A clock capture was latched for this window.
     pub captured: bool,
+}
+
+/// Hardware observation for a response. Neither variant implies peer ACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Response {
+    Completed,
+    Unconfirmed,
 }
 
 /// Raw receive progress and bounded stop confirmation for the shared link
@@ -174,57 +185,42 @@ pub trait LinkRadio: Radio {
     /// no longer read TX or write RX storage.
     fn stop<T: InstantUs>(&mut self, clock: &T) -> bool;
 
-    /// Arm the TX DMA before an RX window for an LLE that answers by itself.
-    ///
-    /// # Safety
-    /// `frame` must stay valid until `respond` or `stop` returns. No-op by
-    /// default. This is the only hook that is a no-op on other backends;
-    /// `finish_rx` and `respond` default to `stop` and `tx_basic`.
-    unsafe fn prime_response(&mut self, _frame: &[u8]) {}
-
-    /// Write an Empty PDU placeholder and arm it for a connection RX.
-    /// Default leaves `tx` alone.
-    ///
-    /// # Safety
-    /// `tx` must be a DMA buffer that stays valid, at the same address, until
-    /// `respond` or `stop` returns. The LLE may read it after this call.
-    unsafe fn prime_link_response(&mut self, _tx: &mut [u8]) {}
-
     /// Microseconds added to the RX end before a software response start.
     /// A backend whose LLE sends at T_IFS returns 0.
     fn response_lead_us(&self) -> u32 {
         120
     }
 
-    /// The last `respond` only waited out a hardware send and did not see
-    /// TX complete. Default false.
-    fn response_unconfirmed(&self) -> bool {
-        false
-    }
-
-    /// Called once RX is done: the frame in the RX buffer is final.
-    ///
-    /// Default `stop`: `true` means the engine is idle. A backend with a
-    /// primed response returns `true` while the engine is still running, so
-    /// the caller must then `respond` or `stop`. `false` means idle was not
-    /// confirmed.
-    fn finish_rx<T: InstantUs>(&mut self, clock: &T) -> bool {
+    /// Finalize reception so the RX buffer can be read. With
+    /// `for_response`, the backend may keep the engine active for an immediate
+    /// response. With `false`, success requires confirmed idle.
+    /// The caller must park if idle is required and cannot be confirmed.
+    fn finish_rx<T: InstantUs>(&mut self, clock: &T, _for_response: bool) -> bool {
         self.stop(clock)
     }
 
-    /// Send the response to the RX that just finished, starting at `start`.
-    ///
-    /// A primed backend only waits for its own TX; the frame must live at
-    /// the primed address, patched in place before the LLE reads it. `Ok`
-    /// from that wait is not proof the patched frame went on air: a late
-    /// patch can leave the placeholder Empty PDU on air. See
-    /// [`Self::response_unconfirmed`].
+    /// Attempt the response to the RX that just finished, starting at `start`.
+    /// `Completed` means the backend observed TX completion for this frame.
+    /// `Unconfirmed` means the backend submitted this frame and may have
+    /// transmitted it, but did not observe completion. In the default
+    /// scheduled TX path, a `Timeout` can occur before or after submission,
+    /// depending on the backend. `Busy` alone does not establish whether this
+    /// frame was submitted. A backend that knows it was submitted reports
+    /// `Unconfirmed` instead.
     ///
     /// # Safety
-    /// Same contract as [`Radio::tx_basic`].
-    unsafe fn respond<T: InstantUs>(&mut self, clock: &T, frame: &[u8], start: u32) -> Result<()> {
+    /// After any outcome, call `stop` before reusing the radio or the DMA
+    /// buffers. Keep the radio and RX/TX storage valid and at the same
+    /// addresses until `stop` confirms idle or the device resets. Do not
+    /// modify the TX buffer while DMA may still be reading it.
+    unsafe fn respond<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start: u32,
+    ) -> Result<Response> {
         // SAFETY: forwarded from the caller.
-        unsafe { self.tx_basic(clock, frame, 0, Some(start)) }
+        unsafe { self.tx_basic(clock, frame, 0, Some(start)) }.map(|()| Response::Completed)
     }
 }
 

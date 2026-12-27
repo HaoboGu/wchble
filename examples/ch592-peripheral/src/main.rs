@@ -26,7 +26,6 @@ mod upper;
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RX: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static ADV: StaticCell<DmaBuf<64>> = StaticCell::new();
-static RSP: StaticCell<DmaBuf<64>> = StaticCell::new();
 static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 
 #[no_mangle]
@@ -34,8 +33,12 @@ static DATA: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") { 360 } else { 60 };
 #[no_mangle]
 static mut STATS: [u32; 65] = [0; 65];
+const TRACE_HEAD_ROWS: usize = 16;
+const TRACE_TAIL_ROWS: usize = 16;
+const TRACE_ROWS: usize = TRACE_HEAD_ROWS + TRACE_TAIL_ROWS;
+const TRACE_WORDS: usize = 8;
 #[no_mangle]
-static mut TRACE: [u32; 64 * 8] = [0; 64 * 8];
+static mut TRACE: [u32; TRACE_ROWS * TRACE_WORDS] = [0; TRACE_ROWS * TRACE_WORDS];
 
 fn put(i: usize, v: u32) {
     if i >= 65 {
@@ -97,11 +100,11 @@ impl InstantUs for Clock {
 
 fn trace_at(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8, a: u32, b: u32) {
     let count = get(39) as usize;
-    // 26 KiB SRAM: 32 opening rows plus a 32-row rolling tail.
-    let row = if count < 64 {
+    // Keep the opening rows and roll over only the tail.
+    let row = if count < TRACE_ROWS {
         count
     } else {
-        32 + (count - 64) % 32
+        TRACE_HEAD_ROWS + (count - TRACE_ROWS) % TRACE_TAIL_ROWS
     };
     let words = [
         now_us,
@@ -117,12 +120,12 @@ fn trace_at(now_us: u32, kind: u32, event: u16, channel: u8, header: u8, len: u8
         unsafe {
             core::ptr::addr_of_mut!(TRACE)
                 .cast::<u32>()
-                .add(row * 8 + i)
+                .add(row * TRACE_WORDS + i)
                 .write_volatile(word);
         }
     }
     put(39, (count + 1) as u32);
-    if count >= 64 {
+    if count >= TRACE_ROWS {
         inc(40);
     }
 }
@@ -140,8 +143,7 @@ fn stop(radio: &mut Ch592Radio, clock: &Clock) {
     }
 }
 
-/// One advertising-window RX through the shared link receive. The engine stays
-/// running after a packet when a response is primed; the caller must stop it.
+/// One advertising-window RX through the shared link receive.
 #[link_section = ".highcode"]
 #[inline(never)]
 fn receive_adv(
@@ -153,8 +155,7 @@ fn receive_adv(
 ) -> Option<link::Received> {
     let mut arm_times = [0; 2];
     // SAFETY: `rx` is a static DMA buffer. A miss after arm stops the engine.
-    // An early miss, before the window is armed, does not. A packet leaves a
-    // primed engine running; the caller stops it.
+    // An early miss, before the window is armed, does not.
     match unsafe {
         link::receive(
             radio,
@@ -170,7 +171,6 @@ fn receive_adv(
         RxResult::Packet(packet) if packet.len <= 40 => Some(packet),
         RxResult::Packet(_) => {
             inc(9);
-            stop(radio, clock);
             None
         }
         RxResult::Missed => None,
@@ -428,8 +428,6 @@ fn advertise(
     adv: &AdvState,
     adv_buf: &DmaBuf<64>,
     adv_len: usize,
-    rsp_buf: &DmaBuf<64>,
-    rsp_len: usize,
     rx: &mut DmaBuf<RX_DMA_MIN>,
     data_buf: &mut DmaBuf<MAX_PDU>,
     finish: u32,
@@ -444,17 +442,13 @@ fn advertise(
             }
             radio.set_channel(channel).unwrap();
             inc(3);
-            // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
-            // the engine on error; the frame only has to live for the call.
+            // SAFETY: adv_buf is static; a failed stop parks the image.
             if unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 0, None) }.is_err() {
                 inc(5);
                 stop(radio, clock);
                 continue;
             }
             inc(4);
-            // The LLE answers an RX here by itself at T_IFS from the TX DMA pointer.
-            // SAFETY: `rsp_buf` is static and not written after setup.
-            unsafe { radio.prime_response(&rsp_buf.0[..rsp_len]) };
             let Some(packet) = receive_adv(
                 radio,
                 clock,
@@ -466,22 +460,10 @@ fn advertise(
             };
             let pdu = &rx.0[..packet.len];
             if adv.validate_scan_req(pdu, packet.crc_ok) {
+                // The fixed scan-only filter has an empty accept list.
+                // Count valid requests rejected by that policy.
                 inc(10);
-                // The LLE is already sending the primed SCAN_RSP; wait for it to
-                // finish before the stop.
-                // SAFETY: `rsp_buf` is static and unchanged.
-                match unsafe { radio.respond(clock, &rsp_buf.0[..rsp_len], packet.end) } {
-                    Ok(()) => {
-                        inc(11);
-                        if radio.response_unconfirmed() {
-                            inc(62);
-                        }
-                    }
-                    Err(_) => inc(12),
-                }
-                stop(radio, clock);
             } else if pdu[0] & 0x0f == 5 {
-                stop(radio, clock);
                 inc(13);
                 match ConnectParams::parse(pdu, packet.crc_ok, adv.own_addr, adv.random_addr) {
                     Ok(params) => {
@@ -529,7 +511,6 @@ fn advertise(
                 }
             } else {
                 inc(9);
-                stop(radio, clock);
             }
         }
         rng ^= rng << 13;
@@ -558,7 +539,6 @@ fn main() -> ! {
     let scratch = SCRATCH.init(DmaBuf::zeroed());
     let rx = RX.init(DmaBuf::zeroed());
     let adv_buf = ADV.init(DmaBuf::zeroed());
-    let rsp_buf = RSP.init(DmaBuf::zeroed());
     let data_buf = DATA.init(DmaBuf::zeroed());
     let mut adv = AdvState {
         enabled: true,
@@ -571,12 +551,7 @@ fn main() -> ! {
             2, 1, 6, 10, 9, b'w', b'c', b'h', b'5', b'9', b'2', b'-', b'p', b'3',
         ],
     );
-    adv.set_scan_rsp(
-        11,
-        &[10, 9, b'w', b'c', b'h', b'5', b'9', b'2', b'-', b'p', b'3'],
-    );
     let adv_len = adv.build_adv_ind(&mut adv_buf.0).unwrap();
-    let rsp_len = adv.build_scan_rsp(&mut rsp_buf.0).unwrap();
     let mut radio = new_radio_with_dma(&mut scratch.0).unwrap();
     if radio.init(&clock).is_err() {
         put(2, 0xe1);
@@ -592,9 +567,7 @@ fn main() -> ! {
     put(2, 2);
     // advDelay (Core 5.4 Vol 6 Part B 4.4.2.2.1): 0-10 ms per event, from a
     // xorshift seeded by the clock; the interval counts from the event start.
-    advertise(
-        &mut radio, &clock, &adv, adv_buf, adv_len, rsp_buf, rsp_len, rx, data_buf, finish,
-    );
+    advertise(&mut radio, &clock, &adv, adv_buf, adv_len, rx, data_buf, finish);
     stop(&mut radio, &clock);
     put(32, clock.now_us().wrapping_sub(started));
     put(33, reg(LLE_BASE, lle::CMD));

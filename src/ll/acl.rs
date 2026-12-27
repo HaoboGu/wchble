@@ -94,7 +94,7 @@ pub struct LinkSequence {
     // frame for every empty reply consumes a substantial part of the IFS.
     outstanding: DataPdu,
     outstanding_valid: bool,
-    transmitted: bool,
+    tx_attempted: bool,
     tx_max_payload: u16,
     rx_max_payload: u16,
     more_data: bool,
@@ -115,7 +115,7 @@ impl LinkSequence {
                 bytes: [0; MAX_LEGACY_PAYLOAD + 2],
             },
             outstanding_valid: false,
-            transmitted: false,
+            tx_attempted: false,
             tx_max_payload: LL_LEGACY_PAYLOAD,
             rx_max_payload: LL_DEFAULT_RX_PAYLOAD,
             more_data: false,
@@ -174,7 +174,7 @@ impl LinkSequence {
         self.outstanding.bytes[1] = payload.len() as u8;
         self.outstanding.bytes[2..payload.len() + 2].copy_from_slice(payload);
         self.outstanding_valid = true;
-        self.transmitted = false;
+        self.tx_attempted = false;
         Ok(())
     }
 
@@ -196,6 +196,13 @@ impl LinkSequence {
     /// Only the on-air bytes are copied, including for empty retransmissions.
     /// The returned length and the PDU length octet delimit the valid bytes;
     /// the retained backing store may contain stale bytes after that boundary.
+    pub fn write_tx_pdu(&mut self, out: &mut [u8]) -> usize {
+        let len = self.prepare_tx_pdu(out);
+        self.note_tx_attempt();
+        len
+    }
+
+    /// Stage a PDU without making a first attempt eligible for peer ACK.
     #[cfg_attr(
         all(
             target_arch = "riscv32",
@@ -204,7 +211,7 @@ impl LinkSequence {
         link_section = ".highcode"
     )]
     #[inline(never)]
-    pub fn write_tx_pdu(&mut self, out: &mut [u8]) -> usize {
+    pub(crate) fn prepare_tx_pdu(&mut self, out: &mut [u8]) -> usize {
         if !self.outstanding_valid {
             self.outstanding.bytes[0] = 1;
             self.outstanding.bytes[1] = 0;
@@ -215,10 +222,15 @@ impl LinkSequence {
             | (u8::from(self.expected_rx_sn) << 2)
             | (u8::from(self.tx_sn) << 3)
             | (u8::from(self.more_data) << 4);
-        self.transmitted = true;
         let frame = pdu.as_bytes();
         out[..frame.len()].copy_from_slice(frame);
         frame.len()
+    }
+
+    /// The radio may have sent this PDU. Keep it eligible for a peer ACK
+    /// across retries, including a retry rejected before transmission.
+    pub(crate) fn note_tx_attempt(&mut self) {
+        self.tx_attempted = true;
     }
 
     /// Process only a fully received PDU whose declared length matches
@@ -250,10 +262,10 @@ impl LinkSequence {
             };
         }
         let peer_nesn = header & 4 != 0;
-        let tx_acked = self.outstanding_valid && self.transmitted && peer_nesn != self.tx_sn;
+        let tx_acked = self.outstanding_valid && self.tx_attempted && peer_nesn != self.tx_sn;
         if tx_acked {
             self.outstanding_valid = false;
-            self.transmitted = false;
+            self.tx_attempted = false;
             self.tx_sn = !self.tx_sn;
         }
         let status = if (header & 8 != 0) != self.expected_rx_sn {
