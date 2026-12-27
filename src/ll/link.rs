@@ -26,7 +26,7 @@ use crate::ll::enc::{
 use crate::ll::sched::{CloseCause, Expiry, LinkWindow, ScheduledLink, ARM_LEAD_US, EVENT_TAIL_US};
 use crate::ll::Role;
 use crate::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
-use crate::rf::{LinkRadio, PhyMode};
+use crate::rf::{LinkRadio, PhyMode, Response};
 use crate::time::InstantUs;
 
 /// `LL_VERSION_IND` this controller reports.
@@ -356,6 +356,9 @@ pub enum RxResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxResult {
     Sent,
+    /// No completion evidence. The attempted frame may still have aired.
+    Unconfirmed,
+    /// The backend rejected a late response before starting TX.
     NotSent,
     Stopped,
 }
@@ -428,8 +431,7 @@ struct DeferredRx {
     payload: [u8; MAX_ENCRYPTED],
     len: u8,
     end: u32,
-    /// The event's TX carried the NESN that acknowledges this PDU. A late or
-    /// retransmitted TX only repeats an older NESN, so the peer resends.
+    /// A completed response carried the NESN acknowledging this PDU.
     acked: bool,
     pending: bool,
 }
@@ -456,6 +458,10 @@ impl DeferredRx {
         self.acked = false;
         self.pending = true;
     }
+}
+
+fn acknowledges_rx(tx_header: u8, rx_header: u8) -> bool {
+    (tx_header & 0x04 != 0) != (rx_header & 0x08 != 0)
 }
 
 /// Control PDUs that carry no Instant and may be answered one event later.
@@ -563,6 +569,12 @@ enum Origin {
     Owner,
 }
 
+#[derive(Clone, Copy)]
+struct RemoteTerminate {
+    reason: u8,
+    rx_header: u8,
+}
+
 pub struct Session<E: AesEngine> {
     conn: PeripheralConnection,
     link: LinkSequence,
@@ -585,8 +597,8 @@ pub struct Session<E: AesEngine> {
     /// `finish` is the session budget, so a running T_terminate outlasts it;
     /// otherwise it is an RF slot boundary that nothing may cross.
     finish_is_budget: bool,
-    /// Peer terminate seen but not yet acknowledged on air; survives a late TX.
-    remote_terminate: Option<u8>,
+    /// Peer terminate awaiting a completed response carrying its ACK.
+    remote_terminate: Option<RemoteTerminate>,
     /// End the link once the control PDU in `pending_control` is acknowledged.
     terminate_after_control: Option<u8>,
     terminate_requested: Option<u8>,
@@ -969,33 +981,14 @@ impl<E: AesEngine> Session<E> {
     }
 }
 
-/// Arm RX and wait for this exchange's frame.
+/// Arm RX, wait for this exchange's frame and stop after reception.
 ///
 /// # Safety
 ///
-/// `rx` must stay valid and exclusively owned until `stop` confirms idle or
-/// the device resets. After `RX_DONE` the CPU may read `rx`. A primed backend
-/// may still be sending, so the caller must not reuse `rx` as a DMA target
-/// until `stop`. The radio must not be moved, reused or dropped in the
-/// meantime, and its `stop` must be truthful.
-///
-/// If the deadline has already passed, `receive` returns `Missed` without
-/// arming and without stopping. On a later miss, `stop` runs and `true` means
-/// idle. After a packet, `finish_rx` runs. Its default stops the engine.
-/// A backend that primed a response returns `true` while the engine is still
-/// running; the caller must then `respond` or `stop`.
-///
-/// A CRC-good length above the encrypted maximum returns `Missed` after
-/// `stop`. `finish_rx` may have left a primed engine running, so this path
-/// stops it before returning. A failed stop returns `Stopped`.
-#[cfg_attr(
-    all(
-        target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208")
-    ),
-    link_section = ".highcode"
-)]
-#[inline(never)]
+/// Keep the radio and RX storage valid and at the same addresses until
+/// `stop` confirms idle or the device resets. After a packet, the radio is
+/// idle and the CPU may read `rx`. A miss before arming leaves the radio
+/// untouched. A failed stop returns `Stopped`, and the caller must park.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
@@ -1006,6 +999,44 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
     expires: u32,
     capture_timeout_us: u32,
     arm_times: &mut [u32; 2],
+) -> RxResult {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        receive_window(
+            radio,
+            clock,
+            host,
+            rx,
+            until,
+            expires,
+            capture_timeout_us,
+            arm_times,
+            false,
+        )
+    }
+}
+
+// A peripheral exchange may leave the receiver active for an immediate
+// response. The caller then owns the stop and the DMA lifetime.
+#[cfg_attr(
+    all(
+        target_arch = "riscv32",
+        any(not(feature = "small-ram"), feature = "ch32v208")
+    ),
+    link_section = ".highcode"
+)]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
+    radio: &mut R,
+    clock: &C,
+    host: &mut H,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    until: u32,
+    expires: u32,
+    capture_timeout_us: u32,
+    arm_times: &mut [u32; 2],
+    for_response: bool,
 ) -> RxResult {
     radio.clear_rx_status();
     let now = clock.now_us();
@@ -1076,8 +1107,8 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
             };
         }
     };
-    // A backend with a primed response keeps running until the caller stops.
-    let stopped = radio.finish_rx(clock);
+    // A backend can keep running for the response until the caller stops.
+    let stopped = radio.finish_rx(clock, for_response);
     #[cfg(all(feature = "ch573-poll-gap", target_arch = "riscv32"))]
     radio.diag_save_poll_gap(poll_max, poll_samples);
     if !stopped {
@@ -1102,7 +1133,7 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
         }
         host.note_rx_oversize();
         host.stat_inc(STAT_INVALID_PDU);
-        // `finish_rx` leaves a primed engine running. Stop before the miss.
+        // `finish_rx` can leave the engine running. Stop before the miss.
         return if radio.stop(clock) {
             RxResult::Missed
         } else {
@@ -1146,31 +1177,34 @@ pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
 ) -> TxResult {
     host.stat_put(STAT_TX_PRE_LATENCY, clock.now_us().wrapping_sub(end));
     // The command deadline is platform-specific and must be calibrated on air.
-    // SAFETY: `tx_basic` completes the DMA or starts none on `Late`; on any
-    // other error the caller keeps `frame` alive past `stop`, see above.
+    // SAFETY: the caller retains the radio and DMA storage through stop.
     let result = unsafe { radio.respond(clock, frame, end.wrapping_add(radio.response_lead_us())) };
     host.stat_put(STAT_TX_POST_LATENCY, clock.now_us().wrapping_sub(end));
-    match result {
-        Ok(()) => {
+    let outcome = match result {
+        Ok(Response::Completed) => {
             host.stat_inc(STAT_TX_OK);
-            // Primed CH592 send: Ok means the wait ended, not that TX was seen.
-            if radio.response_unconfirmed() {
-                host.stat_inc(STAT_TX_UNCONFIRMED);
-                if host.stat_get(STAT_TX_PRE_LATENCY) > 150 {
-                    host.note_tx_entry_late();
-                }
-            }
+            TxResult::Sent
         }
-        Err(crate::Error::Late) => host.stat_inc(STAT_TX_LATE),
-        Err(_) => host.stat_inc(STAT_TX_ERR),
-    }
-    if !radio.stop(clock) {
-        return TxResult::Stopped;
-    }
-    if result.is_ok() {
-        TxResult::Sent
+        Ok(Response::Unconfirmed) => {
+            host.stat_inc(STAT_TX_UNCONFIRMED);
+            TxResult::Unconfirmed
+        }
+        Err(crate::Error::Late) => {
+            if host.stat_get(STAT_TX_PRE_LATENCY) > 150 {
+                host.note_tx_entry_late();
+            }
+            host.stat_inc(STAT_TX_LATE);
+            TxResult::NotSent
+        }
+        Err(_) => {
+            host.stat_inc(STAT_TX_ERR);
+            TxResult::Unconfirmed
+        }
+    };
+    if radio.stop(clock) {
+        outcome
     } else {
-        TxResult::NotSent
+        TxResult::Stopped
     }
 }
 
@@ -1210,14 +1244,12 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 /// # Safety
 ///
 /// `rx` and `tx` must stay valid at the same address until `stop` confirms
-/// idle or the device resets. A primed backend lets the CPU write `tx` after
-/// `RX_DONE`, before T_IFS. The radio must not be moved, reused or dropped in
-/// the meantime, and its `stop` must be truthful.
+/// idle or the device resets. The radio must not be moved, reused or dropped
+/// in the meantime, and its `stop` must be truthful.
 ///
-/// After `receive` returns a packet, a primed backend may still be running.
-/// `respond` then waits out the hardware send; `Ok` is not a TX completion,
-/// and the link still advances SN/NESN. `EventEnd::Close` leaves the stop to
-/// `close_session`. `EventEnd::Stopped` means a stop did not confirm idle.
+/// After `receive` returns a packet, the backend may still be running for
+/// turnaround. `EventEnd::Close` leaves the stop to `close_session`.
+/// `EventEnd::Stopped` means a stop did not confirm idle.
 #[cfg_attr(
     all(
         target_arch = "riscv32",
@@ -1305,12 +1337,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             .unwrap_or_else(|| s.conn.rx_complete_allowance_us() + 64);
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
         radio.diag_begin_snapshot(event == 0 && first_exchange);
-        // A primed backend writes the placeholder; the real PDU replaces it.
-        // SAFETY: `tx` is the connection DMA buffer and stays put until stop.
-        unsafe { radio.prime_link_response(&mut tx.0) };
         // SAFETY: forwarded from this unsafe entry point's caller.
         let rx_result = unsafe {
-            receive(
+            receive_window(
                 radio,
                 clock,
                 host,
@@ -1319,6 +1348,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 expires,
                 capture_us,
                 &mut arm_times,
+                true,
             )
         };
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]
@@ -1390,19 +1420,21 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             let retry = s.link.has_outstanding();
             s.link
                 .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
-            let frame_len = s.link.write_tx_pdu(&mut tx.0);
+            let frame_len = s.link.prepare_tx_pdu(&mut tx.0);
             let tx_end = packet
                 .end
                 .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
             // SAFETY: forwarded from this unsafe entry point's caller.
             let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
                 TxResult::Sent => true,
-                TxResult::NotSent => false,
+                TxResult::Unconfirmed | TxResult::NotSent => false,
                 TxResult::Stopped => return EventEnd::Stopped,
             };
-            if sent {
-                note_tx_pdu(s, frame_len - 2);
-            }
+            let terminated = if sent {
+                note_completed_tx(s, &tx.0[..frame_len])
+            } else {
+                None
+            };
             if retry {
                 host.stat_inc(STAT_RETRANSMIT);
             }
@@ -1412,14 +1444,12 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             if let Some(reason) = report_connection(host, s) {
                 return EventEnd::Close(reason);
             }
-            if !sent {
-                return EventEnd::Continue;
-            }
-            // The retransmitted PDU acknowledges a terminate accepted in an
-            // earlier event; close now instead of waiting for supervision.
-            if let Some(reason) = s.remote_terminate.take() {
+            if let Some(reason) = terminated {
                 host.stat_inc(STAT_TERMINATED_ACK);
                 return EventEnd::Close(reason);
+            }
+            if !sent {
+                break;
             }
             let rearm = host
                 .rx_rearm_window_us()
@@ -1441,7 +1471,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         // After our plaintext LL_START_ENC_REQ, the Central's next non-empty
         // PDU is its encrypted LL_START_ENC_RSP; empty PDUs stay plaintext.
         let ciphertext = s.rx_encrypted && !(llid == 1 && payload.is_empty());
-        let capacity = if ciphertext {
+        let capacity = if s.remote_terminate.is_some() {
+            // Hold the receive sequence on the accepted terminate until a
+            // response carries its ACK. CRC-good peer NESN still applies.
+            false
+        } else if ciphertext {
             // The bridge stores plaintext, so reserve room for the fragment
             // without the MIC, not for the on-air ciphertext.
             let plain_len = payload.len().saturating_sub(BLE_MIC_LEN);
@@ -1574,7 +1608,10 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                                 // A closing link must not send
                                                 // a business reply it still holds.
                                                 s.pending_acl_reply = None;
-                                                s.remote_terminate = Some(reason);
+                                                s.remote_terminate = Some(RemoteTerminate {
+                                                    reason,
+                                                    rx_header: header,
+                                                });
                                             }
                                             ControlAction::None => {
                                                 if payload[0] == 0 && payload.len() == 12 {
@@ -1632,7 +1669,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         let retry = s.link.has_outstanding();
         if !retry {
             s.absorb_host_disconnect(host, packet.end);
-            if s.enc_active {
+            if s.remote_terminate.is_some() {
+                // Leave an empty continuation to acknowledge the peer.
+            } else if s.enc_active {
                 // The IFS budget only covers copying the prepared PDU into the
                 // link layer, so borrow its slot in place instead of moving it.
                 let mut queued = 0u8;
@@ -1710,9 +1749,6 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                         s.request_terminate(host, 0x1e, packet.end);
                     }
                 }
-            } else if s.remote_terminate.is_some() {
-                // The peer closed the link: leave the empty continuation that
-                // acknowledges its terminate instead of queueing more traffic.
             } else if let Some(reason) = s.terminate_requested.take() {
                 s.link.queue(3, &[2, reason]).unwrap();
                 host.terminate_committed();
@@ -1742,24 +1778,21 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         // open instead of closing it after a single exchange.
         s.link
             .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
-        let frame_len = s.link.write_tx_pdu(&mut tx.0);
+        let frame_len = s.link.prepare_tx_pdu(&mut tx.0);
         let tx_end = packet
             .end
             .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
         // SAFETY: forwarded from this unsafe entry point's caller.
         let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
             TxResult::Sent => true,
-            TxResult::NotSent => false,
+            TxResult::Unconfirmed | TxResult::NotSent => false,
             TxResult::Stopped => return EventEnd::Stopped,
         };
-        if sent {
-            note_tx_pdu(s, frame_len - 2);
-        }
-        // Only a fresh PDU carries the NESN that ACKs the deferred one; a
-        // retransmission repeats the older NESN and leaves it unacknowledged.
-        if s.deferred_rx.pending {
-            s.deferred_rx.acked = sent && !retry;
-        }
+        let terminated = if sent {
+            note_completed_tx(s, &tx.0[..frame_len])
+        } else {
+            None
+        };
         host.stat_put(STAT_SEQUENCE_US, sequence_us);
         host.stat_put(STAT_HANDLED_US, handled_us);
         if retry {
@@ -1787,34 +1820,6 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 arm_times[1],
             );
         }
-        if !sent {
-            // A late command means nothing went on air. That is a missed
-            // event, not a failed link: the PDU stays queued and is
-            // retransmitted in the next event.
-            //
-            // The received PDU, however, was already acknowledged in the LL
-            // sequence and the peer will never send it again: dropping it
-            // loses a fragment of a multi-PDU L2CAP frame. Deliver it even
-            // though the response is late.
-            if let Some(reason) = report_connection(host, s) {
-                return EventEnd::Close(reason);
-            }
-            // Likewise, the peer may have acknowledged our previous PDU in
-            // this packet. That Host packet is complete even though our
-            // response is late; dropping its tag here would leak its bridge
-            // slot and HCI credit for good.
-            if let Some(tag) = acknowledged_acl {
-                if !host.ack_tx(tag) {
-                    host.stat_inc(STAT_BRIDGE_FAIL);
-                    return EventEnd::Close(0x1f);
-                }
-            }
-            if deliver_acl && !host.receive_acl(llid, payload) {
-                host.stat_inc(STAT_BRIDGE_FAIL);
-                return EventEnd::Close(0x1f);
-            }
-            return EventEnd::Continue;
-        }
         // Serialize HCI output only after the time-critical radio response.
         if let Some(reason) = report_connection(host, s) {
             return EventEnd::Close(reason);
@@ -1829,9 +1834,14 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             host.stat_inc(STAT_BRIDGE_FAIL);
             return EventEnd::Close(0x1f);
         }
-        if let Some(reason) = s.remote_terminate.take() {
+        if let Some(reason) = terminated {
             host.stat_inc(STAT_TERMINATED_ACK);
             return EventEnd::Close(reason);
+        }
+        if !sent {
+            // The outstanding PDU stays queued. Finish this event after
+            // delivering any accepted RX and retiring any peer-ACKed ACL.
+            break;
         }
         let rearm = host
             .rx_rearm_window_us()
@@ -1935,13 +1945,25 @@ fn note_control_rx<E: AesEngine>(s: &mut Session<E>, payload: &[u8]) {
     }
 }
 
-fn note_tx_pdu<E: AesEngine>(s: &mut Session<E>, len: usize) {
-    let len = len as u16;
+fn note_completed_tx<E: AesEngine>(s: &mut Session<E>, frame: &[u8]) -> Option<u8> {
+    s.link.confirm_tx_pdu();
+    let len = (frame.len() - 2) as u16;
     s.tx_pdus += 1;
     s.max_tx_pdu = s.max_tx_pdu.max(len);
     if len > LL_LEGACY_PAYLOAD {
         s.tx_over_27 += 1;
     }
+
+    let header = frame[0];
+    if s.deferred_rx.pending && acknowledges_rx(header, s.deferred_rx.header) {
+        s.deferred_rx.acked = true;
+    }
+    let terminate = s.remote_terminate?;
+    if acknowledges_rx(header, terminate.rx_header) {
+        s.remote_terminate = None;
+        return Some(terminate.reason);
+    }
+    None
 }
 
 fn note_rx_pdu<E: AesEngine>(s: &mut Session<E>, len: usize) {
@@ -2396,15 +2418,17 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                         ControlAction::Terminate(reason) => {
                             // Mirror the plaintext path. The peer stops after
                             // seeing its terminate acknowledged, so close now
-                            // if this event's TX carried the ACK. A late or
-                            // retransmitted TX makes the peer resend the
-                            // terminate; close on that event instead.
+                            // if a completed response carried the ACK.
+                            // Otherwise keep it pending for a later event.
                             s.pending_acl_reply = None;
                             if acked {
                                 host.stat_inc(STAT_TERMINATED_ACK);
                                 return Some(reason);
                             }
-                            s.remote_terminate = Some(reason);
+                            s.remote_terminate = Some(RemoteTerminate {
+                                reason,
+                                rx_header: header,
+                            });
                         }
                         ControlAction::None => {
                             if plain[0] == 0 && len == 12 {
@@ -2532,10 +2556,8 @@ fn service_pending<E: AesEngine, H: LinkHost<Aes = E>>(
 /// # Safety
 ///
 /// `rx` and `tx` must stay valid at the same address until `stop` confirms
-/// idle or the device resets. A primed backend writes an Empty PDU placeholder
-/// into `tx` and may send it; the CPU replaces that placeholder before T_IFS.
-/// The radio must not be moved, reused or dropped in the meantime, and its
-/// `stop` must be truthful.
+/// idle or the device resets. The radio must not be moved, reused or dropped
+/// in the meantime, and its `stop` must be truthful.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn step<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     s: &mut Session<E>,

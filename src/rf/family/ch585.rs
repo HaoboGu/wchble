@@ -641,6 +641,11 @@ impl Ch585Radio {
             regs::write(LLE_BASE, lle::MODE, lle5_mode::POST_INIT);
         }
     }
+
+    #[inline(always)]
+    fn prepare_rx_tx(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// SysTick CNTL: the counter the timeout `Clock` also samples.
@@ -670,7 +675,7 @@ fn wait_trig_gap(start: u32) {
 }
 
 ch58x_common! {
-    Ch585Radio,
+    Ch585Radio, prepare_rx_tx,
     unsafe fn tx_basic<T: InstantUs>(
         &mut self,
         clock: &T,

@@ -196,6 +196,13 @@ impl LinkSequence {
     /// Only the on-air bytes are copied, including for empty retransmissions.
     /// The returned length and the PDU length octet delimit the valid bytes;
     /// the retained backing store may contain stale bytes after that boundary.
+    pub fn write_tx_pdu(&mut self, out: &mut [u8]) -> usize {
+        let len = self.prepare_tx_pdu(out);
+        self.confirm_tx_pdu();
+        len
+    }
+
+    /// Stage a PDU without making a first attempt eligible for peer ACK.
     #[cfg_attr(
         all(
             target_arch = "riscv32",
@@ -204,7 +211,7 @@ impl LinkSequence {
         link_section = ".highcode"
     )]
     #[inline(never)]
-    pub fn write_tx_pdu(&mut self, out: &mut [u8]) -> usize {
+    pub(crate) fn prepare_tx_pdu(&mut self, out: &mut [u8]) -> usize {
         if !self.outstanding_valid {
             self.outstanding.bytes[0] = 1;
             self.outstanding.bytes[1] = 0;
@@ -215,10 +222,15 @@ impl LinkSequence {
             | (u8::from(self.expected_rx_sn) << 2)
             | (u8::from(self.tx_sn) << 3)
             | (u8::from(self.more_data) << 4);
-        self.transmitted = true;
         let frame = pdu.as_bytes();
         out[..frame.len()].copy_from_slice(frame);
         frame.len()
+    }
+
+    /// Make the staged PDU eligible for acknowledgement. An unsuccessful
+    /// retry leaves a prior confirmed transmission eligible.
+    pub(crate) fn confirm_tx_pdu(&mut self) {
+        self.transmitted = true;
     }
 
     /// Process only a fully received PDU whose declared length matches

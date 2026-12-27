@@ -34,7 +34,7 @@ use crate::rf::isr::IsrState;
 use crate::rf::regs::{self, autocfg, bb, bb_irq, lle, rfend};
 use crate::rf::timing::{v208_rx_capture_reload_half_us, v208_tx_window_half_us};
 use crate::rf::txrx::{tx_frame_valid, DmaBuf, MAX_PDU, RX_DMA_MIN};
-use crate::rf::{Channel, PhyMode, Radio, RfCallback, RfEvent};
+use crate::rf::{Channel, PhyMode, Radio, Response, RfCallback, RfEvent};
 use crate::time::InstantUs;
 use crate::{Error, Result};
 
@@ -539,6 +539,28 @@ impl Ch592Radio {
         }
     }
 
+    /// Disarm the TX trigger and replace the previous TX DMA source before
+    /// enabling RX. Keep valid SRAM backing even if the LLE accesses TX DMA
+    /// during the receive phase. This buffer contains no valid data PDU.
+    #[inline]
+    fn prepare_rx_tx(&mut self) -> Result<()> {
+        self.tx_bounce.0.fill(0);
+        let ptr = self.tx_bounce.0.as_ptr() as u32;
+        unsafe {
+            regs::rmw(BB_BASE, bb::RFCTRL, bb5::TX_TRIG, 0);
+            // EVT ll_slave_process selects RX before arming. Clearing
+            // TX_TRIG alone let the LLE send from the RX-phase DMA source.
+            regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, autocfg::ARM_RX);
+            core::arch::asm!("fence w, o", options(nostack));
+            regs::write(LLE_BASE, lle5::TXBUFPTR, ptr);
+            // Only the low 16 bits of the SRAM address are readable.
+            if regs::read(LLE_BASE, lle5::TXBUFPTR) as u16 != ptr as u16 {
+                return Err(Error::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
     /// Complete the automatic RX-to-TX turnaround (`ll_slave_process`).
     /// The RX command stays live. The caller holds `frame` until the LLE stops.
     unsafe fn respond_link<T: InstantUs>(
@@ -546,7 +568,7 @@ impl Ch592Radio {
         clock: &T,
         frame: &[u8],
         rx_end: u32,
-    ) -> Result<()> {
+    ) -> Result<Response> {
         if !tx_frame_valid(frame) || frame.as_ptr() as usize & 3 != 0 {
             return Err(Error::InvalidState);
         }
@@ -559,14 +581,23 @@ impl Ch592Radio {
         let margin = v208_tx_window_half_us(self.phy_tx, 4)
             - v208_tx_window_half_us(self.phy_tx, 0);
         let window = tx_window + margin;
+        let ptr = frame.as_ptr() as u32;
         unsafe {
             // Publish the completed PDU before changing the DMA source.
             core::arch::asm!("fence w, o", options(nostack));
-            regs::write(LLE_BASE, lle5::TXBUFPTR, frame.as_ptr() as u32);
+            regs::write(LLE_BASE, lle5::TXBUFPTR, ptr);
+            if regs::read(LLE_BASE, lle5::TXBUFPTR) as u16 != ptr as u16 {
+                return Ok(Response::Unconfirmed);
+            }
             regs::rmw(BB_BASE, bb::RFCTRL, 0, bb5::TX_TRIG);
             regs::rmw(BB_BASE, bb::AUTOCFG, 3, 0);
         }
         self.set_phy_tx_mode(self.phy_tx, window, lle5_irq::RX_DONE | lle5_irq::TX_DONE);
+        // Bit 0 also reports RX completion. Require it to clear between the
+        // receive and transmit phases before treating a later assertion as TX.
+        if unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } & lle5_irq::LINK_TX_DONE != 0 {
+            return Ok(Response::Unconfirmed);
+        }
         unsafe {
             regs::rmw(BB_BASE, bb::RFCTRL, bb5::DIR_MASK, 0);
             regs::rmw(BB_BASE, bb::RFCTRL, bb5::DIR_MASK, bb5::DIR_RX);
@@ -579,20 +610,17 @@ impl Ch592Radio {
         let deadline = rx_end.wrapping_add(window / 2);
         // BLE_SetPHYTxMode budgets 158 us for the 150 us inter-frame space.
         let earliest_end = rx_end.wrapping_add(tx_window / 2 - 8);
-        self.isr.response_unconfirmed = true;
         loop {
             let now = clock.now_us();
             if now.wrapping_sub(earliest_end) as i32 >= 0
                 && unsafe { regs::read(LLE_BASE, lle::IRQSTAT) } & lle5_irq::LINK_TX_DONE != 0
             {
-                self.isr.response_unconfirmed = false;
-                break;
+                return Ok(Response::Completed);
             }
             if now.wrapping_sub(deadline) as i32 >= 0 {
-                break;
+                return Ok(Response::Unconfirmed);
             }
         }
-        Ok(())
     }
 
     /// Vendor `ble_ll_hw_api_shut`.
@@ -612,7 +640,7 @@ impl Ch592Radio {
 }
 
 ch58x_common! {
-    Ch592Radio,
+    Ch592Radio, prepare_rx_tx,
     unsafe fn tx_basic<T: InstantUs>(
         &mut self,
         clock: &T,
@@ -761,43 +789,13 @@ ch58x_common! {
         rc
     }
 
-    // A scan response can be loaded as-is ahead of RX. The LLE schedules the
-    // turnaround at T_IFS.
-    unsafe fn prime_response(&mut self, frame: &[u8]) {
-        // A failed prime must not leave the previous window armed.
-        self.isr.response_primed = false;
-        self.isr.response_unconfirmed = false;
-        if tx_frame_valid(frame) && frame.as_ptr() as usize & 0x3 == 0 {
-            unsafe { regs::write(LLE_BASE, lle5::TXBUFPTR, frame.as_ptr() as u32) };
-            self.isr.response_primed = true;
-        }
-    }
-
-    unsafe fn prime_link_response(&mut self, tx: &mut [u8]) {
-        self.isr.response_primed = false;
-        self.isr.response_unconfirmed = false;
-        if tx.len() < 2 {
-            return;
-        }
-        // Keep the fallback Empty PDU separate from the real response buffer.
-        // Both DMA sources stay live until the connection exchange stops.
-        self.tx_bounce.0[..2].copy_from_slice(&[0x01, 0]);
-        unsafe { regs::write(LLE_BASE, lle5::TXBUFPTR, self.tx_bounce.0.as_ptr() as u32) };
-        self.isr.response_primed = true;
-    }
-
     fn response_lead_us(&self) -> u32 {
         0
     }
 
-    fn response_unconfirmed(&self) -> bool {
-        self.isr.response_unconfirmed
-    }
-
-    // Keep the engine running after RX_DONE when a response is primed.
-    // `true` here does not mean the engine is idle.
-    fn finish_rx<T: InstantUs>(&mut self, clock: &T) -> bool {
-        self.isr.response_primed || self.stop(clock)
+    fn finish_rx<T: InstantUs>(&mut self, clock: &T, for_response: bool) -> bool {
+        // Only peripheral data exchanges request the live RX-to-TX turnaround.
+        (for_response && self.channel < 37) || self.stop(clock)
     }
 
     unsafe fn respond<T: InstantUs>(
@@ -805,32 +803,11 @@ ch58x_common! {
         clock: &T,
         frame: &[u8],
         start: u32,
-    ) -> Result<()> {
-        self.isr.response_unconfirmed = false;
-        // TXBUFPTR reads back only the low 16 bits of the SRAM address.
-        let tx_ptr = unsafe { regs::read(LLE_BASE, lle5::TXBUFPTR) } & 0xffff;
-        if self.isr.response_primed && tx_ptr == self.tx_bounce.0.as_ptr() as u32 & 0xffff {
-            self.isr.response_primed = false;
-            // SAFETY: the connection caller retains both buffers until stop.
-            return unsafe { self.respond_link(clock, frame, start) };
+    ) -> Result<Response> {
+        if self.channel >= 37 {
+            return Err(Error::Unsupported);
         }
-        let primed = self.isr.response_primed && tx_ptr == frame.as_ptr() as u32 & 0xffff;
-        if !primed {
-            self.isr.response_primed = false;
-            // `start` is the RX end; software TX still uses the 120 us lead.
-            return unsafe { self.tx_basic(clock, frame, 0, Some(start.wrapping_add(120))) };
-        }
-        if !tx_frame_valid(frame) {
-            self.isr.response_primed = false;
-            return Err(Error::InvalidState);
-        }
-        // The primed scan response can complete without the standalone
-        // TX_DONE latch. Wait through its airtime before the caller stops the
-        // engine and report the unconfirmed completion.
-        let limit = start.wrapping_add(150 + (u32::from(frame[1]) + 10) * 8 + 300);
-        while (clock.now_us().wrapping_sub(limit) as i32) < 0 {}
-        self.isr.response_primed = false;
-        self.isr.response_unconfirmed = true;
-        Ok(())
+        // SAFETY: the caller keeps the DMA buffers and radio live until stop.
+        unsafe { self.respond_link(clock, frame, start) }
     }
 }

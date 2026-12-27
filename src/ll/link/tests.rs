@@ -73,6 +73,8 @@ pub(crate) struct FakeRadio {
     late: bool,
     /// Next transmit returns this error, with the engine stopped, once.
     tx_error: Option<crate::Error>,
+    /// Next response has no TX completion evidence.
+    response_unconfirmed: bool,
     /// Report a capture that never completes, to exercise the capture timeout.
     stall_capture: bool,
     stop_ok: bool,
@@ -105,6 +107,7 @@ impl FakeRadio {
             sent: Vec::new(),
             late: false,
             tx_error: None,
+            response_unconfirmed: false,
             stall_capture: false,
             stop_ok: true,
             primed: false,
@@ -253,8 +256,21 @@ impl LinkRadio for FakeRadio {
         self.stops.set(self.stops.get() + 1);
         self.stop_ok
     }
-    fn finish_rx<T: InstantUs>(&mut self, clock: &T) -> bool {
-        self.primed || self.stop(clock)
+    unsafe fn respond<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start: u32,
+    ) -> crate::Result<Response> {
+        if core::mem::take(&mut self.response_unconfirmed) {
+            return Ok(Response::Unconfirmed);
+        }
+        // SAFETY: forwarded from the caller.
+        unsafe { self.tx_basic(clock, frame, 0, Some(start)) }.map(|()| Response::Completed)
+    }
+
+    fn finish_rx<T: InstantUs>(&mut self, clock: &T, for_response: bool) -> bool {
+        (for_response && self.primed) || self.stop(clock)
     }
 }
 
@@ -1385,16 +1401,12 @@ fn late_response_retransmits_the_outstanding_pdu_and_acks_only_once() {
     // peer PDU does not acknowledge it (NESN=0).
     h.radio.late = true;
     h.radio.push(FakeRadio::frame(empty_with(false, true)));
-    h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(h.radio.sent.len(), 1, "Late response never reached the air");
     assert_eq!(h.host.stats[19], 1);
     assert!(h.host.acked.is_empty(), "Late is not an ACK");
 
-    // A Late response returns without advancing the event, so the outer loop
-    // first re-runs the same (now expired) window and then moves on.
-    assert_eq!(h.event(FINISH), EventEnd::Continue);
-    assert_eq!(h.radio.sent.len(), 1, "the expired window sends nothing");
+    assert_eq!(h.session.event_counter(), 2, "Late ends the current event");
 
     // The peer retransmits its SN because it never saw our ACK: our PDU is
     // retransmitted unchanged in the next event.
@@ -1420,6 +1432,32 @@ fn late_response_retransmits_the_outstanding_pdu_and_acks_only_once() {
 }
 
 #[test]
+fn an_unconfirmed_first_response_is_not_eligible_for_peer_ack() {
+    let mut h = Harness::new();
+    let tag = crate::hci::connection::test_tag(0, 1, 9);
+    h.host.acl_tx.push_back(queued_data_acl(tag));
+    h.radio.response_unconfirmed = true;
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.stats[STAT_TX_OK], 0);
+    assert_eq!(h.host.stats[STAT_TX_UNCONFIRMED], 1);
+
+    // Even an advancing NESN cannot retire the unsent ACL before TX completes.
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent.len(), 1);
+    assert_eq!(h.radio.sent[0][0] & 0x0b, 2, "same ACL LLID and SN");
+    assert_eq!(&h.radio.sent[0][2..], &[0xde, 0xad, 0xbe, 0xef]);
+    assert!(h.host.acked.is_empty());
+
+    h.radio.push(FakeRadio::frame(empty_with(true, false)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.acked, std::vec![tag]);
+}
+
+#[test]
 fn late_response_still_completes_the_acknowledged_host_packet() {
     let mut h = Harness::new();
     let tag = crate::hci::connection::test_tag(0, 1, 10);
@@ -1437,7 +1475,6 @@ fn late_response_still_completes_the_acknowledged_host_packet() {
     // HCI credit is lost for good.
     h.radio.late = true;
     h.radio.push(FakeRadio::frame(empty_with(true, true)));
-    h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(h.radio.sent.len(), 1, "Late response never reached the air");
     assert_eq!(
@@ -1447,7 +1484,6 @@ fn late_response_still_completes_the_acknowledged_host_packet() {
     );
 
     // Later events cannot complete the same packet twice.
-    assert_eq!(h.event(FINISH), EventEnd::Continue);
     h.radio.push(FakeRadio::frame(empty_with(true, false)));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
@@ -2255,6 +2291,79 @@ fn a_remote_terminate_survives_a_late_ack() {
 }
 
 #[test]
+fn an_unconfirmed_terminate_ack_keeps_the_link_open_after_valid_and_bad_crc_rx() {
+    let mut h = Harness::new();
+    let terminate = std::vec![0x03, 2, 0x02, 0x13];
+
+    h.radio.response_unconfirmed = true;
+    h.radio.push(FakeRadio::frame(terminate.clone()));
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(
+        h.session.remote_terminate.map(|terminate| terminate.reason),
+        Some(0x13)
+    );
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
+
+    h.radio.response_unconfirmed = true;
+    h.radio.push(FakeRadio::bad_frame(terminate));
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(
+        h.session.remote_terminate.map(|terminate| terminate.reason),
+        Some(0x13)
+    );
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
+    assert_eq!(h.host.stats[STAT_TX_UNCONFIRMED], 2);
+    assert_eq!(
+        h.session.event_counter(),
+        2,
+        "failed responses end their events"
+    );
+
+    // A different peer SN cannot displace the pending terminate ACK.
+    h.radio.push(FakeRadio::frame(empty_with(false, true)));
+    assert_eq!(h.event(FINISH), EventEnd::Close(0x13));
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
+    assert_eq!(h.radio.sent, std::vec![std::vec![0x05, 0]]);
+}
+
+#[test]
+fn an_unconfirmed_response_advances_a_self_run_event_once() {
+    for crc_ok in [true, false] {
+        let mut h = Harness::new();
+        let prepare = h.session.conn.rx_start_us().wrapping_sub(100);
+        h.clock.advance(prepare.wrapping_sub(h.clock.now()));
+        h.radio.response_unconfirmed = true;
+        h.radio.push(if crc_ok {
+            FakeRadio::frame(empty_pdu())
+        } else {
+            FakeRadio::bad_frame(empty_pdu())
+        });
+
+        assert_eq!(h.step_budget(FINISH), Control::Continue);
+        assert_eq!(h.session.event_counter(), 1);
+        assert_eq!(h.host.stats[STAT_EVENTS], 1);
+        assert_eq!(h.radio.windows_armed.len(), 1);
+        assert_eq!(h.host.stats[STAT_TX_UNCONFIRMED], 1);
+    }
+}
+
+#[test]
+fn an_unconfirmed_response_and_failed_stop_prevent_close_and_rearm() {
+    let mut h = Harness::new();
+    h.radio.primed = true;
+    h.radio.response_unconfirmed = true;
+    h.radio.stop_ok = false;
+    h.radio
+        .push(FakeRadio::frame(std::vec![0x03, 2, 0x02, 0x13]));
+
+    assert_eq!(h.event(FINISH), EventEnd::Stopped);
+    assert_eq!(h.radio.windows_armed.len(), 1);
+    assert_eq!(h.radio.stops.get(), 1);
+    assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
+    assert!(h.host.closes.is_empty());
+}
+
+#[test]
 fn a_crc_error_retransmission_closes_a_pending_terminate() {
     let mut h = Harness::new();
     h.session.pending_acl_reply = Some(AclReply::new(2, &[0x66]).unwrap());
@@ -2296,8 +2405,10 @@ fn an_encrypted_remote_terminate_closes_once_its_ack_is_sent() {
     h.session.enc_active = true;
     h.session.rx_encrypted = true;
 
-    // The Central's encrypted LL_TERMINATE_IND is parsed after the event; its
-    // ACK left with this event's empty response.
+    // Retrying our outstanding Empty PDU still refreshes its NESN. The
+    // encrypted terminate is parsed after that response has completed.
+    h.session.link.queue(1, &[]).unwrap();
+    h.session.link.confirm_tx_pdu();
     let mut peer = Encryption::new(
         session.clone(),
         EncRole::Central,
@@ -2321,7 +2432,8 @@ fn an_encrypted_remote_terminate_closes_once_its_ack_is_sent() {
     assert_eq!(control, Control::Closed(0x13));
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 1);
     assert_eq!(h.radio.sent.len(), 1, "empty PDU carried the ACK");
-    assert_eq!(h.radio.sent[0][0] & 3, 1);
+    assert_eq!(h.host.stats[STAT_RETRANSMIT], 1);
+    assert_eq!(h.radio.sent[0], [0x05, 0]);
 }
 
 #[test]
@@ -2368,7 +2480,10 @@ fn an_encrypted_remote_terminate_waits_for_a_late_ack() {
         }
     }
     assert_eq!(control, Control::Continue);
-    assert_eq!(h.session.remote_terminate, Some(0x13));
+    assert_eq!(
+        h.session.remote_terminate.map(|terminate| terminate.reason),
+        Some(0x13)
+    );
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0, "not acknowledged yet");
 
     // Queued traffic must wait: only the ACK continuation may go out. The

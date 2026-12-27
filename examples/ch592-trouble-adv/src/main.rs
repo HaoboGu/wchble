@@ -1,9 +1,7 @@
-//! Minimal CH592 Host slice: SoftRunner + Trouble Host drives legacy ADV_IND.
+//! CH592 legacy advertising and GATT through SoftRunner and Trouble Host.
 //!
-//! The Host owns advertising through HCI; the radio task executes the
-//! controller's TX requests, listens for CONNECT_IND after each ADV_IND, and
-//! runs the shared link engine until the peer disconnects. GATT is the next
-//! P5 slice, not part of this image.
+//! The Host owns advertising through HCI. The radio task sends ADV_IND,
+//! listens for CONNECT_IND and runs the shared link and termination engine.
 
 #![no_std]
 #![no_main]
@@ -24,7 +22,7 @@ use trouble_host::prelude::*;
 use wchble::crypto::Aes128;
 use wchble::hci::link::{LinkExtras, RunnerHost};
 use wchble::hci::SoftRunner;
-use wchble::ll::conn::ConnectParams;
+use wchble::ll::conn::{time_reached, ConnectParams};
 use wchble::ll::link::{self, Control, Session, X1Snapshot};
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 use wchble::rf::{new_radio_with_dma, Backend, LinkRadio, PhyMode, Radio};
@@ -32,6 +30,7 @@ use wchble::time::InstantUs;
 
 const ADV_AA: u32 = 0x8e89_bed6;
 const ADV_CRC_INIT: u32 = 0x55_5555;
+const CONNECTION_BUDGET_US: u32 = 30 * 60 * 1_000_000;
 
 /// Static random address C2:FF:EE:00:00:92 (two MSBs of the last octet = 11).
 const RAND_ADDR: [u8; 6] = [0x92, 0x00, 0x00, 0xEE, 0xFF, 0xC2];
@@ -43,7 +42,6 @@ static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 // TX storage is static: a stop that cannot confirm idle must not free a frame
 // the LLE may still be reading (see `Radio::tx_basic`).
 static ADV_BUF: StaticCell<DmaBuf<64>> = StaticCell::new();
-static RSP_BUF: StaticCell<DmaBuf<64>> = StaticCell::new();
 static TX_BUF: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 static RADIO: StaticCell<Backend> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
@@ -91,10 +89,6 @@ pub static P5STATS: [AtomicU32; 65] = [const { AtomicU32::new(0) }; 65];
 
 /// Anchor of the event the engine is about to serve, for trace offsets.
 static STEP_ANCHOR: AtomicU32 = AtomicU32::new(0);
-
-/// SCAN_REQ answers: sent, and failed (late or engine error).
-static SCAN_RSP_TX: AtomicU32 = AtomicU32::new(0);
-static SCAN_RSP_ERR: AtomicU32 = AtomicU32::new(0);
 
 fn stat(slot: usize, value: u32) {
     P5STATS[slot].store(value, Ordering::Relaxed);
@@ -283,15 +277,15 @@ async fn controller_task(
     clock: &'static EmbassyClock,
     rx: &'static mut DmaBuf<RX_DMA_MIN>,
     adv_buf: &'static mut DmaBuf<64>,
-    rsp_buf: &'static mut DmaBuf<64>,
     tx_buf: &'static mut DmaBuf<MAX_PDU>,
 ) -> ! {
     let mut next_tx = Instant::now();
     let mut was_enabled = false;
     let mut adv_len = 0usize;
     let mut session: Option<Session<Aes128>> = None;
-    // The single-link milestone runs for at most 30 minutes per connection.
+    let mut terminate_at = 0u32;
     let mut finish = 0u32;
+    let mut terminating = false;
 
     loop {
         stat_add(1);
@@ -307,8 +301,13 @@ async fn controller_task(
             STEP_ANCHOR.store(s.event_start_us(), Ordering::Relaxed);
             let control = {
                 let mut host = RunnerHost::new(soft, Extras);
+                let now = clock.now_us();
+                if !terminating && time_reached(now, terminate_at) {
+                    s.request_owner_terminate(&mut host, now);
+                    terminating = true;
+                }
                 // SAFETY: rx/tx are static cells and this task parks on StopTimeout.
-                unsafe { link::step(s, &mut host, radio, clock, rx, tx_buf, finish) }
+                unsafe { link::step_budget(s, &mut host, radio, clock, rx, tx_buf, finish) }
             };
             let next_anchor = s.event_start_us();
             if s.take_event_served() {
@@ -323,19 +322,20 @@ async fn controller_task(
                     adv_len = 0;
                 }
                 Control::Finish => {
-                    // The per-connection budget expired: run the shared close so
-                    // the Host publishes Disconnection Complete (local host,
-                    // 0x16) and can advertise again.
+                    // The cap elapsed before a termination PDU was queued.
+                    // Close locally so the Host can advertise again.
                     let closed = {
                         let mut host = RunnerHost::new(soft, Extras);
                         link::close_session(&mut host, radio, clock, s, 0x16)
                     };
-                    if closed {
-                        stat(31, 0x16);
-                        session = None;
-                        was_enabled = false;
-                        adv_len = 0;
+                    if !closed {
+                        stat(31, 0xfffc);
+                        core::future::pending::<()>().await
                     }
+                    stat(31, 0x16);
+                    session = None;
+                    was_enabled = false;
+                    adv_len = 0;
                 }
                 Control::StopTimeout => {
                     // Unconfirmed stop: park with the radio and buffers untouched.
@@ -358,7 +358,10 @@ async fn controller_task(
             // executor oversleep past the window, which reads as a deaf link.
             if session.is_some() {
                 let now = clock.now_us();
-                let wake = next_anchor.wrapping_sub(2_000);
+                let mut wake = next_anchor.wrapping_sub(2_000);
+                if !terminating && time_reached(wake, terminate_at) {
+                    wake = terminate_at;
+                }
                 let delta = wake.wrapping_sub(now) as i32;
                 let wait = if delta > 100 { delta as u64 } else { 100 };
                 Timer::after(Duration::from_micros(wait)).await;
@@ -416,12 +419,8 @@ async fn controller_task(
             radio.set_aa_crc(ADV_AA, ADV_CRC_INIT);
             stat(40, 3);
             stat(41, clock.now_us());
-            // Build before TX so the window can open within T_IFS. Prime after
-            // TX, because TX points the DMA at the advertisement.
-            let rsp_len = soft.ll.adv.build_scan_rsp(&mut rsp_buf.0).unwrap_or(0);
-            // CH592 has no chained TX-then-listen helper. Send the
-            // advertisement, prime the scan response, then open the RX window.
-            // SAFETY: `adv_buf` stays alive for the call.
+            // Send the advertisement, then listen for CONNECT_IND.
+            // SAFETY: adv_buf is static; a failed stop parks this task.
             let sent = unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 0, None) };
             if sent.is_err() {
                 stat_add(5);
@@ -433,10 +432,6 @@ async fn controller_task(
                 continue;
             }
             stat_add(4);
-            if rsp_len >= 2 {
-                // SAFETY: `rsp_buf` stays the DMA source until `respond` or `stop`.
-                unsafe { radio.prime_response(&rsp_buf.0[..rsp_len]) };
-            }
             stat(40, 4);
             stat(41, clock.now_us());
 
@@ -511,20 +506,6 @@ async fn controller_task(
                             }
                             Err(_) => stat_add(34),
                         }
-                    } else if !pdu.is_empty() && pdu[0] & 0x0f == 0x03 {
-                        stat_add(35);
-                        // A scannable advertiser answers SCAN_REQ with a
-                        // SCAN_RSP one T_IFS after the request completes.
-                        if soft.ll.adv.validate_scan_req(pdu, crc_ok) && rsp_len >= 2 {
-                            // SAFETY: the primed buffer stays at this address.
-                            let sent =
-                                unsafe { radio.respond(clock, &rsp_buf.0[..rsp_len], end) }.is_ok();
-                            if sent {
-                                SCAN_RSP_TX.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                SCAN_RSP_ERR.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
                     } else {
                         // Any other advertising-channel PDU.
                         stat_add(35);
@@ -532,7 +513,7 @@ async fn controller_task(
                 }
                 None => stat_add(36),
             }
-            // SCAN_RSP or the listen window may still own the DMA.
+            // The listen window may still own the DMA.
             if !radio.stop(clock) {
                 stat(31, 0xfffc);
                 core::future::pending::<()>().await
@@ -550,7 +531,13 @@ async fn controller_task(
             // `end` is the CONNECT_IND completion time the anchor is built
             // from; the budget starts at acceptance, not at task startup.
             let s = Session::new(params, chsel, end, end, [0u8; 12], [0u8; 8]);
-            finish = clock.now_us().wrapping_add(30 * 60 * 1_000_000);
+            (terminate_at, finish) = link::budget_schedule(
+                clock.now_us(),
+                CONNECTION_BUDGET_US,
+                params.timeout,
+                params.interval,
+            );
+            terminating = false;
             stat(50, 0);
             stat(51, s.event_start_us().wrapping_sub(end));
             stat(52, u32::from(params.interval));
@@ -796,9 +783,8 @@ async fn main(spawner: Spawner) -> ! {
     stat(0, 8);
 
     let adv_buf = ADV_BUF.init(DmaBuf::zeroed());
-    let rsp_buf = RSP_BUF.init(DmaBuf::zeroed());
     let tx_buf = TX_BUF.init(DmaBuf::zeroed());
-    match controller_task(soft, radio, &CLOCK, rx, adv_buf, rsp_buf, tx_buf) {
+    match controller_task(soft, radio, &CLOCK, rx, adv_buf, tx_buf) {
         Ok(token) => spawner.spawn(token),
         Err(_) => stat(37, 2),
     }

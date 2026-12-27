@@ -2,7 +2,7 @@
 
 Finite LE 1M peripheral for the CH592. It is a port of
 [`examples/ch585-peripheral`](../ch585-peripheral/README.md): legacy `ADV_IND`
-on channels 37/38/39, `SCAN_RSP`, `CONNECT_IND`, and the shared link engine
+on channels 37/38/39, `CONNECT_IND`, and the shared link engine
 (`src/ll/link.rs`) through `Ch592Radio`. There is no HCI Host, GATT database,
 pairing, or encryption. ATT requests other than Exchange MTU get Request Not
 Supported. The advertised name is `wch592-p3` and the address is
@@ -39,43 +39,30 @@ probe-rs download --probe 1a86:8010:2FC58F06B4A9 --chip CH592 --verify $ELF
 probe-rs reset --probe 1a86:8010:2FC58F06B4A9 --chip CH592
 ```
 
-`STATS` is a 65-word counter block. Slots 0-63 match the CH585 peripheral
-runner, except as listed below. Slots 10/11 count accepted `SCAN_REQ` and
-finished waits.
-Slot 61 counts run-limit terminate requests. Slot 62 counts primed
-`respond` waits that returned without a TX completion, on both the
-advertising path and the connection path. Slot 64 counts connection waits
-whose `transmit` entry, after `write_tx_pdu`, was more than 150 us after the
-RX end. That entry is not the instant the buffer was patched. Slot 47 is the
-channel map, and slot 63 is `STAT_BRIDGE_FAIL`.
-There is no automatic runner; read the block after the image parks. Reads on
-a running board can freeze advertising, and `reset` clears the block. The
-address is build-specific. The 2026-12-25 image below has `STATS` at
-`0x20004b5c`.
+`STATS` is a 65-word counter block. Slots 0–63 follow the CH585 peripheral
+runner except where this example assigns its own counters. Slot 10 counts
+valid `SCAN_REQ` frames. Slot 61 counts run-limit terminate requests. Slot
+62 counts connection responses without completion evidence. Slot 64 counts
+connection responses rejected as late when entry to `transmit` was more than
+150 µs after the RX end. Slot 47 is the channel map and slot 63 is
+`STAT_BRIDGE_FAIL`.
 
-For a peripheral T_IFS capture use a wide sniffer capture (no `--follow`) and
-filter on the advertiser address in tshark.
+Read the block after the image parks. Reads on a running board can freeze
+advertising, and reset clears the block. The address is build-specific.
+The 2026-12-25 image below has `STATS` at `0x20004b5c`.
 
-## How the response is sent
+## Response path
 
-Before an advertising-window RX, and before each connection RX, the backend
-points the TX DMA pointer (`LLE+0x78`) at the response buffer. After any RX
-in that window the LLE may send whatever that buffer holds, about 150 us
-later. That includes a `SCAN_REQ` for another device, a neighbour `ADV_IND`,
-and a `CONNECT_IND`. Software cannot veto the send. The connection path
-primes an Empty PDU placeholder; the real PDU is written over it before
-T_IFS. `respond` waits T_IFS plus airtime plus 300 us from the RX end. The
-hardware-sent frame does not raise `TX_DONE`, so that wait returning `Ok` is
-not proof the patched frame went on air. A patch later than T_IFS can leave
-the placeholder on air. Slot 62 counts these unconfirmed waits.
+`SCAN_RSP` is disabled pending validation of request filtering and T_IFS.
+Before an RX arm, the CH592 backend selects RX in BB AUTOCFG, clears the TX
+trigger and redirects the previous TX DMA pointer to cleared SRAM.
+On data channels, the backend installs the staged response after RX
+completes. The link treats a fresh LLE completion in the TX phase as a
+local TX result and uses a CRC-valid peer NESN for acknowledgement.
+Silicon validation of the receive-phase TX gate and response timing
+remains open.
 
-That the hardware sends the frame itself is the working explanation, not a
-proven mechanism. `TXBUFPTR` reads back only its low 16 bits.
-
-A software `tx_basic` after `RX_DONE` never put a `SCAN_RSP` on air in the
-2026-12-22 runs. The shared `link::transmit` still adds 120 us before a
-software response. On this chip the primed path does not use that 120 us.
-
+The board results below describe earlier images that preloaded responses.
 ## Board result, 2026-12-22
 
 Probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`. Sniffer serial
@@ -138,11 +125,5 @@ connection waits.
 - The run-limit terminate is host-tested through the shared API and has not
   closed a board connection.
 - advDelay was not measured as a distribution.
-- The automatic response can fire for a frame that is not a request to this
-  device. Untested.
-- After an accepted advertising request, the primed wait is about T_IFS plus
-  airtime plus 300 us, and the advertising loop also allows a 600 us receive
-  window. That wait blocks the next advertising event.
-- A primed `respond` that returns `Ok` still advances SN/NESN. Slot 62 is
-  the only counter that says the send was not confirmed.
+- The updated receive and TX sequence has not been validated on a board.
 - The package and LED pins of this board are still unrecorded.

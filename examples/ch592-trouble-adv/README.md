@@ -4,10 +4,23 @@ CH592 Host bring-up image. A `SoftRunner` controller plus Trouble Host drives
 legacy advertising and a small GATT server. This is the `small-ram` path used
 by `ch573-trouble-adv`, on the 26 KiB CH592.
 
-The advertising loop sends `ADV_IND`, primes the scan response, and receives
-with a capture reload. A software `tx_basic` after `RX_DONE` did not put a
-`SCAN_RSP` on air in the CH592 peripheral runs, so this image uses the primed
-response.
+The advertising loop sends `ADV_IND` and listens for `CONNECT_IND`.
+`SCAN_RSP` is disabled pending validation of the CH592 RX-to-TX gate and
+response timing after checking the scan request. Active scanners can use
+the data in `ADV_IND`, which uses the legacy connectable and scannable format.
+The CH592 RX path selects RX in BB AUTOCFG, clears the TX trigger and
+redirects the previous TX DMA pointer before arming RX.
+On data channels it installs the staged response after RX, then waits for
+LLE completion in the TX phase. The shared link only makes the PDU eligible
+for acknowledgement after observed completion and a confirmed stop.
+Retiring an outstanding PDU also requires a CRC-valid peer NESN ACK.
+
+The connection budget reserves one supervision timeout plus four connection
+intervals before the 30-minute cap to request `LL_TERMINATE_IND`. The peer
+gets reason `0x13` and a peer ACK closes locally with `0x16`. A running
+`T_terminate` may extend past the cap and expires with `0x22`. If the cap is
+reached before a terminate PDU is queued, the example falls back to a local
+close. The task parks if the radio cannot confirm idle.
 
 CH592 is QingKe V4C. The current HAL selects the V3C runtime, which writes
 `CORECFGR` `0x25`. On this board that leaves `mstatus.MIE` set after a CSR
@@ -20,27 +33,48 @@ cd examples/ch592-trouble-adv
 cargo build --release
 ```
 
-The target is `riscv32imac-unknown-none-elf`. The 2026-12-25 release ELF
-sha256 is `15ca3ba99032b0459e9a5a1f49e1cbb1d322a65edcae7e8e9485bab23be169a7`.
-`_ebss` `0x20004270`, `_stack_start` `0x20006800`, gap 9616 bytes. That gap
-is not a measured stack peak.
+The target is `riscv32imac-unknown-none-elf`.
 
-## Board result
+## Board result for the register fixes through 591ef5e
 
-Firmware counters only, on probe `1a86:8010:2FC58F06B4A9`. There is no
-sniffer capture, so advertising on air is not confirmed.
+CH592 probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`, with a OnePlus
+CPH2411 central on LE 1M. Five matching links (48.75 ms interval, latency 0,
+5 s supervision timeout) connected and completed service discovery. The
+phone and board each recorded five successful GATT reads and five writes.
+The board recorded 39/40 RX hits in the first eight events and 787/804
+across the five links. An RX hit required a clock capture and CRC-good RX.
 
-Five 25-second boots stayed in advertising with no panic. A `wlink reset`
-after flash also reached advertising.
+The board image used the same AUTOCFG and RFEND clear masks as the register
+fixes. Its diagnostic ELF SHA-256 was
+`58e4d4cacd13e966fe53640954ec0aad5a1e4ffbf4430c4cb03ce93c252b89c2`.
+Each link recorded a local `0x16` close at the five-second diagnostic cap.
+The production ELF for these register fixes was built separately.
 
-Against the local CH585 central, one run accepted `CONNECT_IND` and the Host
-accepted the connection. The link then closed with supervision timeout
-`0x08`: 133 events, 25 received packets, 108 empty events. GATT reads and
-writes stayed 0. The central's last GATT error was client setup.
+## Board result for the response handling changes
+
+A CH585 central connected to the production CH592 image on LE 1M and
+completed three GATT cycles. CH592 recorded six reads and three writes.
+The production ELF SHA-256 was
+`239f22e41d7fd3fb30be0af820ca1c0ccd4393ceb3ef8268f99252d66687ae69`.
+
+A separate diagnostic image missed the same response deadline on three
+connections. The CH585 receiver observed no clock capture or response in
+those windows and retransmitted with the same NESN. The next response
+matched the staged PDU and advanced the central's NESN. In five-second
+budget runs the peripheral closed with `0x16` after a confirmed peer ACK
+and with `0x22` when the central withheld the ACK.
+
+## Historical result, 2026-12-25
+
+An earlier image accepted `CONNECT_IND` from a CH585 central and then
+closed with supervision timeout `0x08`. The board counted 25 RX packets
+over 133 events and zero GATT reads and writes. ELF SHA-256
+`15ca3ba99032b0459e9a5a1f49e1cbb1d322a65edcae7e8e9485bab23be169a7`.
 
 ## Limits
 
-- Connection does not stay up, and GATT read/write is not reached.
-- No 2M, no DLE.
-- The HAL still selects the V3C core for CH592. The `CORECFGR` write is local
-  to this example.
+Board coverage is limited to LE 1M. LE 2M, DLE, the 30-minute duration,
+failed stops and active scanning remain unverified. The CH585 receiver
+verified CRC and PDU bytes in the sampled responses. An LLE completion
+indicates a local hardware event. Peer acknowledgment still depends on
+receiving a valid NESN.
