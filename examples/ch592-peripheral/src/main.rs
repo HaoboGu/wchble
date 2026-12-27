@@ -456,7 +456,8 @@ fn advertise(
             };
             let pdu = &rx.0[..packet.len];
             if adv.validate_scan_req(pdu, packet.crc_ok) {
-                // Count valid requests while scan responses are disabled.
+                // The fixed scan-only filter has an empty accept list.
+                // Count valid requests rejected by that policy.
                 inc(10);
             } else if pdu[0] & 0x0f == 5 {
                 inc(13);

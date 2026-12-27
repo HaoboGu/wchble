@@ -53,7 +53,10 @@ The 2026-12-25 image below has `STATS` at `0x20004b5c`.
 
 ## Response path
 
-`SCAN_RSP` is disabled pending validation of request filtering and T_IFS.
+The legacy `ADV_IND` uses a fixed scan-only advertising filter
+(Core 5.4 Vol 6 Part B §4.3.2) with an empty Filter Accept List. The
+example ignores scan requests and accepts valid `CONNECT_IND` requests.
+Include discovery data in the advertisement itself.
 Before an RX arm, the CH592 backend selects RX in BB AUTOCFG, clears the TX
 trigger and redirects the previous TX DMA pointer to cleared SRAM.
 On data channels, the backend installs the staged response after RX

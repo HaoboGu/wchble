@@ -73,8 +73,9 @@ pub(crate) struct FakeRadio {
     late: bool,
     /// Next transmit returns this error, with the engine stopped, once.
     tx_error: Option<crate::Error>,
-    /// Next response has no TX completion evidence.
-    response_unconfirmed: bool,
+    /// Next response has no completion evidence. The value says whether
+    /// the frame reached the peer in the fixture.
+    response_unconfirmed: Option<bool>,
     /// Report a capture that never completes, to exercise the capture timeout.
     stall_capture: bool,
     stop_ok: bool,
@@ -107,7 +108,7 @@ impl FakeRadio {
             sent: Vec::new(),
             late: false,
             tx_error: None,
-            response_unconfirmed: false,
+            response_unconfirmed: None,
             stall_capture: false,
             stop_ok: true,
             primed: false,
@@ -262,7 +263,10 @@ impl LinkRadio for FakeRadio {
         frame: &[u8],
         start: u32,
     ) -> crate::Result<Response> {
-        if core::mem::take(&mut self.response_unconfirmed) {
+        if let Some(on_air) = self.response_unconfirmed.take() {
+            if on_air {
+                self.sent.push(frame.to_vec());
+            }
             return Ok(Response::Unconfirmed);
         }
         // SAFETY: forwarded from the caller.
@@ -1432,29 +1436,81 @@ fn late_response_retransmits_the_outstanding_pdu_and_acks_only_once() {
 }
 
 #[test]
-fn an_unconfirmed_first_response_is_not_eligible_for_peer_ack() {
+fn peer_ack_retires_an_acl_received_without_local_tx_done() {
     let mut h = Harness::new();
     let tag = crate::hci::connection::test_tag(0, 1, 9);
     h.host.acl_tx.push_back(queued_data_acl(tag));
-    h.radio.response_unconfirmed = true;
+    h.radio.response_unconfirmed = Some(true);
     h.radio.push(FakeRadio::frame(empty_pdu()));
     assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.radio.sent.len(), 1);
+    assert_eq!(&h.radio.sent[0][2..], &[0xde, 0xad, 0xbe, 0xef]);
     assert_eq!(h.host.stats[STAT_TX_OK], 0);
     assert_eq!(h.host.stats[STAT_TX_UNCONFIRMED], 1);
+    assert!(h.host.acked.is_empty());
 
-    // Even an advancing NESN cannot retire the unsent ACL before TX completes.
     h.radio.push(FakeRadio::frame(empty_with(true, true)));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
-    assert_eq!(h.radio.sent.len(), 1);
-    assert_eq!(h.radio.sent[0][0] & 0x0b, 2, "same ACL LLID and SN");
-    assert_eq!(&h.radio.sent[0][2..], &[0xde, 0xad, 0xbe, 0xef]);
-    assert!(h.host.acked.is_empty());
+    assert_eq!(h.host.acked, std::vec![tag]);
+    assert_eq!(h.radio.sent[1][0] & 0x0b, 0x09, "the next empty uses SN=1");
+    assert_eq!(h.radio.sent[1][1], 0);
+    assert_eq!(h.host.stats[STAT_RETRANSMIT], 0);
+}
 
-    h.radio.push(FakeRadio::frame(empty_with(true, false)));
+#[test]
+fn unconfirmed_acl_retries_if_no_valid_peer_ack_arrives() {
+    let mut h = Harness::new();
+    let tag = crate::hci::connection::test_tag(0, 1, 9);
+    h.host.acl_tx.push_back(queued_data_acl(tag));
+    h.radio.response_unconfirmed = Some(false);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+
+    // The next packet carries an apparent ACK but failed CRC. Retry with
+    // the same SN and payload, even if this retry's TX latch is also lost.
+    h.radio.response_unconfirmed = Some(true);
+    h.radio.push(FakeRadio::bad_frame(empty_with(true, true)));
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.host.acked.is_empty());
+    assert_eq!(h.radio.sent[0][0] & 0x0b, 2);
+    assert_eq!(&h.radio.sent[0][2..], &[0xde, 0xad, 0xbe, 0xef]);
+
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
     h.radio.push(FakeRadio::missed());
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(h.host.acked, std::vec![tag]);
+    assert_eq!(h.host.stats[STAT_RETRANSMIT], 1);
+}
+
+#[test]
+fn a_response_rejected_before_tx_is_not_eligible_for_peer_ack() {
+    for error in [
+        crate::Error::Late,
+        crate::Error::InvalidState,
+        crate::Error::Busy,
+    ] {
+        let mut h = Harness::new();
+        let tag = crate::hci::connection::test_tag(0, 1, 9);
+        h.host.acl_tx.push_back(queued_data_acl(tag));
+        h.radio.tx_error = Some(error);
+        h.radio.push(FakeRadio::frame(empty_pdu()));
+        assert_eq!(h.event(FINISH), EventEnd::Continue);
+        assert!(h.radio.sent.is_empty());
+
+        // An advancing NESN cannot retire an ACL that was never submitted.
+        h.radio.push(FakeRadio::frame(empty_with(true, true)));
+        h.radio.push(FakeRadio::missed());
+        assert_eq!(h.event(FINISH), EventEnd::Continue);
+        assert_eq!(h.radio.sent[0][0] & 0x0b, 2);
+        assert_eq!(&h.radio.sent[0][2..], &[0xde, 0xad, 0xbe, 0xef]);
+        assert!(h.host.acked.is_empty());
+
+        h.radio.push(FakeRadio::frame(empty_with(true, false)));
+        h.radio.push(FakeRadio::missed());
+        assert_eq!(h.event(FINISH), EventEnd::Continue);
+        assert_eq!(h.host.acked, std::vec![tag]);
+    }
 }
 
 #[test]
@@ -2295,7 +2351,7 @@ fn an_unconfirmed_terminate_ack_keeps_the_link_open_after_valid_and_bad_crc_rx()
     let mut h = Harness::new();
     let terminate = std::vec![0x03, 2, 0x02, 0x13];
 
-    h.radio.response_unconfirmed = true;
+    h.radio.response_unconfirmed = Some(false);
     h.radio.push(FakeRadio::frame(terminate.clone()));
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(
@@ -2304,7 +2360,7 @@ fn an_unconfirmed_terminate_ack_keeps_the_link_open_after_valid_and_bad_crc_rx()
     );
     assert_eq!(h.host.stats[STAT_TERMINATED_ACK], 0);
 
-    h.radio.response_unconfirmed = true;
+    h.radio.response_unconfirmed = Some(false);
     h.radio.push(FakeRadio::bad_frame(terminate));
     assert_eq!(h.event(FINISH), EventEnd::Continue);
     assert_eq!(
@@ -2332,7 +2388,7 @@ fn an_unconfirmed_response_advances_a_self_run_event_once() {
         let mut h = Harness::new();
         let prepare = h.session.conn.rx_start_us().wrapping_sub(100);
         h.clock.advance(prepare.wrapping_sub(h.clock.now()));
-        h.radio.response_unconfirmed = true;
+        h.radio.response_unconfirmed = Some(false);
         h.radio.push(if crc_ok {
             FakeRadio::frame(empty_pdu())
         } else {
@@ -2351,7 +2407,7 @@ fn an_unconfirmed_response_advances_a_self_run_event_once() {
 fn an_unconfirmed_response_and_failed_stop_prevent_close_and_rearm() {
     let mut h = Harness::new();
     h.radio.primed = true;
-    h.radio.response_unconfirmed = true;
+    h.radio.response_unconfirmed = Some(false);
     h.radio.stop_ok = false;
     h.radio
         .push(FakeRadio::frame(std::vec![0x03, 2, 0x02, 0x13]));
@@ -2408,7 +2464,7 @@ fn an_encrypted_remote_terminate_closes_once_its_ack_is_sent() {
     // Retrying our outstanding Empty PDU still refreshes its NESN. The
     // encrypted terminate is parsed after that response has completed.
     h.session.link.queue(1, &[]).unwrap();
-    h.session.link.confirm_tx_pdu();
+    h.session.link.note_tx_attempt();
     let mut peer = Encryption::new(
         session.clone(),
         EncRole::Central,

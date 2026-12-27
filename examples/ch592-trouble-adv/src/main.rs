@@ -17,7 +17,7 @@ use embassy_time::{Duration, Instant, Timer};
 use portable_atomic as _;
 use qingke_rt as _;
 use static_cell::StaticCell;
-use trouble_host::advertise::{Advertisement, AdvertisementParameters};
+use trouble_host::advertise::{AdvFilterPolicy, Advertisement, AdvertisementParameters};
 use trouble_host::prelude::*;
 use wchble::crypto::Aes128;
 use wchble::hci::link::{LinkExtras, RunnerHost};
@@ -590,6 +590,7 @@ async fn advertise_task(
     params.interval_min = Duration::from_millis(100);
     params.interval_max = Duration::from_millis(100);
     params.own_addr_kind = Some(AddrKind::RANDOM);
+    params.filter_policy = AdvFilterPolicy::FilterScan;
 
     loop {
         match peripheral
@@ -680,6 +681,7 @@ fn init_soft() -> &'static mut SoftRunner {
         SoftRunner::new_in_place(dst);
         &mut *dst
     };
+    soft.require_empty_scan_filter();
     soft.set_bd_addr([0x00, 0x00, 0x00, 0xC2, 0xFF, 0xEE]);
     soft.set_random_addr(RAND_ADDR);
     soft

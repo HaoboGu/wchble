@@ -587,8 +587,11 @@ impl Ch592Radio {
             core::arch::asm!("fence w, o", options(nostack));
             regs::write(LLE_BASE, lle5::TXBUFPTR, ptr);
             if regs::read(LLE_BASE, lle5::TXBUFPTR) as u16 != ptr as u16 {
-                return Ok(Response::Unconfirmed);
+                // The RX gate is still selected and no TX trigger was issued.
+                return Err(Error::InvalidState);
             }
+            // This trigger and gate release submit the frame. Failures
+            // after this point may still leave a response on air.
             regs::rmw(BB_BASE, bb::RFCTRL, 0, bb5::TX_TRIG);
             regs::rmw(BB_BASE, bb::AUTOCFG, 3, 0);
         }

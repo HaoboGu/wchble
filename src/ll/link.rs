@@ -358,8 +358,10 @@ pub enum TxResult {
     Sent,
     /// No completion evidence. The attempted frame may still have aired.
     Unconfirmed,
-    /// The backend rejected a late response before starting TX.
+    /// The backend rejected the frame before starting its transmission.
     NotSent,
+    /// Failure without evidence that this frame was submitted.
+    Failed,
     Stopped,
 }
 
@@ -1196,9 +1198,17 @@ pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
             host.stat_inc(STAT_TX_LATE);
             TxResult::NotSent
         }
-        Err(_) => {
+        Err(crate::Error::Timeout) => {
             host.stat_inc(STAT_TX_ERR);
             TxResult::Unconfirmed
+        }
+        Err(crate::Error::Busy) => {
+            host.stat_inc(STAT_TX_ERR);
+            TxResult::Failed
+        }
+        Err(crate::Error::InvalidState | crate::Error::Unsupported) => {
+            host.stat_inc(STAT_TX_ERR);
+            TxResult::NotSent
         }
     };
     if radio.stop(clock) {
@@ -1427,7 +1437,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // SAFETY: forwarded from this unsafe entry point's caller.
             let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
                 TxResult::Sent => true,
-                TxResult::Unconfirmed | TxResult::NotSent => false,
+                TxResult::Unconfirmed => {
+                    s.link.note_tx_attempt();
+                    false
+                }
+                TxResult::NotSent | TxResult::Failed => false,
                 TxResult::Stopped => return EventEnd::Stopped,
             };
             let terminated = if sent {
@@ -1785,7 +1799,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         // SAFETY: forwarded from this unsafe entry point's caller.
         let sent = match unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) } {
             TxResult::Sent => true,
-            TxResult::Unconfirmed | TxResult::NotSent => false,
+            TxResult::Unconfirmed => {
+                s.link.note_tx_attempt();
+                false
+            }
+            TxResult::NotSent | TxResult::Failed => false,
             TxResult::Stopped => return EventEnd::Stopped,
         };
         let terminated = if sent {
@@ -1946,7 +1964,7 @@ fn note_control_rx<E: AesEngine>(s: &mut Session<E>, payload: &[u8]) {
 }
 
 fn note_completed_tx<E: AesEngine>(s: &mut Session<E>, frame: &[u8]) -> Option<u8> {
-    s.link.confirm_tx_pdu();
+    s.link.note_tx_attempt();
     let len = (frame.len() - 2) as u16;
     s.tx_pdus += 1;
     s.max_tx_pdu = s.max_tx_pdu.max(len);

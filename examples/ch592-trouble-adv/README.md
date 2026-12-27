@@ -4,16 +4,21 @@ CH592 Host bring-up image. A `SoftRunner` controller plus Trouble Host drives
 legacy advertising and a small GATT server. This is the `small-ram` path used
 by `ch573-trouble-adv`, on the 26 KiB CH592.
 
-The advertising loop sends `ADV_IND` and listens for `CONNECT_IND`.
-`SCAN_RSP` is disabled pending validation of the CH592 RX-to-TX gate and
-response timing after checking the scan request. Active scanners can use
-the data in `ADV_IND`, which uses the legacy connectable and scannable format.
+The advertising loop sends legacy connectable and scannable `ADV_IND`.
+Trouble requests the scan-only advertising filter (policy `0x01`). The
+controller enables advertising only with an empty Filter Accept List,
+so all scan requests are filtered and valid `CONNECT_IND` requests remain
+eligible. Put discovery data in `ADV_IND`. The controller rejects policies
+`0x00`, `0x02` and `0x03` with HCI status `0x11`. After Reset, configure
+policy `0x01` again before enabling advertising. Enabling with another
+policy or a nonempty list returns `0x0c`.
+
 The CH592 RX path selects RX in BB AUTOCFG, clears the TX trigger and
 redirects the previous TX DMA pointer before arming RX.
 On data channels it installs the staged response after RX, then waits for
-LLE completion in the TX phase. The shared link only makes the PDU eligible
-for acknowledgement after observed completion and a confirmed stop.
-Retiring an outstanding PDU also requires a CRC-valid peer NESN ACK.
+LLE completion in the TX phase. After a confirmed stop, any submitted
+response is eligible for a CRC-valid peer NESN ACK. A missing hardware
+completion keeps the PDU queued unless the peer acknowledges it.
 
 The connection budget reserves one supervision timeout plus four connection
 intervals before the 30-minute cap to request `LL_TERMINATE_IND`. The peer

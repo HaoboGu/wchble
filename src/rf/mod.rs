@@ -77,8 +77,9 @@ pub trait Radio {
     /// - `Ok`: the DMA has completed; the borrow may end.
     /// - `Err(Late)`: no transmission started; no DMA is in flight, but
     ///   `TXBUFPTR` may still name `frame` until the next call.
-    /// - Any other error: a transmission may have started and the LLE may
-    ///   still be reading `frame` (or a TX bounce inside the radio); keep
+    /// - `Err(InvalidState | Unsupported)`: this frame was rejected before TX.
+    /// - `Err(Timeout | Busy)`: a transmission may have started and the LLE
+    ///   may still be reading `frame` (or a TX bounce inside the radio); keep
     ///   both at the same address until `stop` confirms idle, and do not
     ///   reuse, move or drop the radio otherwise.
     unsafe fn tx_basic<T: InstantUs>(
@@ -200,7 +201,12 @@ pub trait LinkRadio: Radio {
 
     /// Attempt the response to the RX that just finished, starting at `start`.
     /// `Completed` means the backend observed TX completion for this frame.
-    /// `Unconfirmed` means the backend could not establish completion.
+    /// `Unconfirmed` means the backend submitted this frame and may have
+    /// transmitted it, but did not observe completion. In the default
+    /// scheduled TX path, `Timeout` indicates a submitted transmission that
+    /// did not complete in time. `Busy` alone does not establish whether this
+    /// frame was submitted. A backend that knows it was submitted reports
+    /// `Unconfirmed` instead.
     ///
     /// # Safety
     /// After any outcome, call `stop` before reusing the radio or the DMA
