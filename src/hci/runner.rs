@@ -8310,6 +8310,53 @@ mod tests {
     }
 
     #[test]
+    fn ext_scan_report_encodes_periodic_interval_from_sync_info() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        enable_ext_scan(&mut runner, false);
+        let mut sync_info = [0u8; crate::ll::sync::SYNC_INFO_LEN];
+        sync_info[2..4].copy_from_slice(&128u16.to_le_bytes());
+        let expected = crate::ll::sync::SyncInfo::parse(&sync_info).interval_slots;
+        // ExtHdrLen = flags + ADI + SyncInfo = 1 + 2 + 18.
+        let mut payload = [0u8; 1 + 21 + 3];
+        payload[0] = 21;
+        payload[1] = 0x28; // ADI | SyncInfo
+        payload[2..4].copy_from_slice(&0x1123u16.to_le_bytes());
+        payload[4..22].copy_from_slice(&sync_info);
+        payload[22..].copy_from_slice(&[0x02, 0x01, 0x06]);
+        let mut dma = std::vec![0u8; 2 + payload.len()];
+        dma[0] = 0x47; // ADV_EXT_IND, TxAdd random
+        dma[1] = payload.len() as u8;
+        dma[2..].copy_from_slice(&payload);
+        let primary = scan::Pdu::parse(&dma, true).unwrap();
+        let data = &[0x02, 0x01, 0x06];
+        let report = scan::ExtReport {
+            primary: primary.ext_header().unwrap(),
+            secondary: None,
+            data,
+            primary_phy: 1,
+            secondary_phy: 0,
+            data_status: 0,
+            rssi: -42,
+        };
+
+        assert!(runner.push_ext_adv_report(&report));
+        assert!(runner.pump_once());
+        let packet = transport::try_receive_controller_packet().unwrap();
+        let p = packet.payload();
+        assert_eq!(p[0], 0x3e);
+        assert_eq!(p[2], 0x0d);
+        assert_eq!(p[15], 1, "SID from ADI");
+        assert_eq!(
+            &p[18..20],
+            &expected.to_le_bytes(),
+            "Periodic_Advertising_Interval from SyncInfo"
+        );
+        assert_eq!(&p[28..31], data);
+    }
+
+    #[test]
     fn ext_scan_duplicate_filter_uses_the_sid() {
         let _guard = test_lock();
         transport::drain_channels_for_test();

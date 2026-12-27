@@ -27,6 +27,8 @@ jobs:
             features: controller,small-ram
           - profile: small-ram with 128-byte HCI packets
             features: controller,small-ram,hci-packet-128
+          - profile: CH592 controller small-ram
+            features: ch592,controller,small-ram
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,6 +94,9 @@ jobs:
             features: long-run
           - example: ch592-trouble-adv
             trouble: true
+          - example: ch592-ext-scan
+          - example: ch592-ext-scan
+            features: sync
           - example: ch573-peripheral
           - example: ch573-trouble-adv
             trouble: true

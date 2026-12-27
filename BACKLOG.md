@@ -1,6 +1,6 @@
 # wchble BLE bring-up backlog
 
-Updated 2026-12-13. These are open defects, evidence gaps and acceptance work,
+Updated 2026-12-28. These are open defects, evidence gaps and acceptance work,
 not features implicitly promised by the current example. Keep functional,
 capture, recovery, platform and compliance results separate. Do not retry away
 failures or retroactively change archived results. Stage status follows merged
@@ -38,7 +38,18 @@ re-checked 2026-12-22). The package variant and LED/button pins are not yet
 recorded. The older CH592 record naming `F93D8F067E10` is untrusted because
 that probe now maps to CH585.
 
-- **CH592 support status (2026-12-25):** RF smoke is board-verified. The connect-only peripheral in `examples/ch592-peripheral` has on-air SCAN_RSP T_IFS samples and firmware-counter connection closes; see that example README. Host and GATT are not started. Previous 2026-12-22 note: only the RF smoke was board-verified.
+- **CH592 support status (2026-12-27, PR #67 merged as `b317f58`):** the Trouble
+  Host GATT server in `examples/ch592-trouble-adv` runs on the `small-ram`
+  SoftRunner path. LE 1M connections, service discovery and GATT reads/writes
+  were board-verified with a CH585 central (three links, six reads, three
+  writes on the `cc49cc7` production image) and with a CPH2411 Android peer
+  (five accepted links, five reads and five writes on a diagnostic image).
+  The 2026-12-25 "Host and GATT are not started" statement below is
+  superseded; see `examples/ch592-trouble-adv/README.md` for image hashes and
+  evidence boundaries. Unverified on CH592: LE 2M, DLE, secure/privacy,
+  central role, extended scanning, the 30-minute Host budget, naturally lost
+  TX completions with peer receipt, and failed stops.
+- **CH592 support status (2026-12-25, superseded):** RF smoke is board-verified. The connect-only peripheral in `examples/ch592-peripheral` has on-air SCAN_RSP T_IFS samples and firmware-counter connection closes; see that example README. Host and GATT are not started. Previous 2026-12-22 note: only the RF smoke was board-verified.
   `examples/ch592-rf-smoke` built from `main` @ `23fd1c5` (ELF sha256
   `2433b12b…`) printed init/TX/RX markers on SDI, and the nRF sniffer saw
   CRC-valid `ADV_IND` frames with AdvA bytes `c1:ff:ee:00:00:01` named
@@ -1767,10 +1778,26 @@ fixture's fixed 600 µs single-AUX case.
   source got 186 reports / 0 misses (1M) and 181 / 1 (2M), interval 128, last
   0x0f payload matched. Evidence:
   `local-docs/results/ch32v208-parity-20261216/ext-scan/`.
-- [ ] **CH592 connection acceptance is incomplete.** `examples/ch592-peripheral` advertises, answers `SCAN_REQ`, and has closed connections in firmware counters. Connection-event T_IFS still has only two 148 us air samples, most events are empty, and the run-limit terminate has not closed a board connection. Host and GATT are not started. See `examples/ch592-peripheral/README.md`.
-- [ ] **CH592/CH573 extended scanning are code-only.** They share the
-  controller code but have no extended-scan example or board run; do not infer
-  capability from the shared path or the V208 result.
+- [ ] **CH592 connect-only peripheral residuals.** `examples/ch592-peripheral` advertises, answers `SCAN_REQ`, and has closed connections in firmware counters. Connection-event T_IFS still has only two 148 us air samples from an earlier image, most events were empty in the 2026-12-25 run, and the run-limit terminate has not closed a board connection. See `examples/ch592-peripheral/README.md`. The separate Host image `examples/ch592-trouble-adv` is now LE 1M GATT board-verified (PR #67); its unverified 2M/DLE/secure/central/long-run scope is in that example README.
+- [x] **CH592 extended-scan parity board round (2026-12-28).**
+  `examples/ch592-ext-scan` (PR #70) passed four 30 s runs against
+  `examples/ch585-ext-adv` on CH592 probe `1a86:8010:2FC58F06B4A9` (Chip ID
+  `0x92000000`) with CH585 peer `1a86:8010:7E238F0602BE`: plain 36/36 AUX,
+  `secondary_phy=1`; plain 22/22 AUX, `secondary_phy=2`; sync 95 reports / 0
+  misses (1M) and 176 / 0 (2M), interval 128 and HCI 0x0d
+  `Periodic_Advertising_Interval=128`. All four matched the 128-byte X2a marker
+  with zero arm/command/stop errors and zero dropped reports; smoke images were
+  restored with verify. CI passed 23/23 (host tests and firmware links).
+  Evidence: `examples/ch592-ext-scan/README.md` and local
+  `local-docs/results/ch592-ext-scan-20261228/observations.md`.
+- [ ] **CH592 extended-scan remaining scope.** Active `AUX_SCAN_REQ`,
+  `AUX_CHAIN_IND` chains on air, connectable/scannable extended sets, long
+  AuxPtr offsets/ACAD, directed/anonymous paths, PAwR, connection coexistence,
+  nRF sniffer/Android cross-check, and measured runtime peak stack headroom
+  beyond the 6 KiB link-time assert remain unverified.
+- [ ] **CH573 extended scanning is code-only.** It shares the controller code
+  but has no extended-scan example or board run; do not infer capability from
+  the shared path or the V208 result.
 
 ## Periodic advertising + SYNC — capability-parity Phase 3 (2026-12-12)
 
