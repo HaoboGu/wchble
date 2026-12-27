@@ -88,7 +88,7 @@ reports transmit success after the local TX completion flag is set.
 
 ## P2 board status
 
-The current image passed CH582M P2 functional testing with one Linux BlueZ
+The CH582M image passed P2 functional testing with one Linux BlueZ
 adapter. Eight cold-start runs on the 60-second build (SHA-256
 `eeef95ca60d4a118ee51ca81db2fede467d88b7c4fb206b6b73fe802feb4d290`)
 completed discovery, characteristic read and write, notification, read-back,
@@ -96,7 +96,7 @@ and reconnect with read-back. All 16 central-initiated disconnects reported
 HCI reason `0x16`. The post-run snapshots recorded LL reason `0x13`, the
 expected ACK sequence, and local TX completion for each close.
 
-The current 360-second build (SHA-256
+The 360-second board-test build (SHA-256
 `1f6ddf930b098e130f665c9713a002edd2efb3f8a70dea91bd61ae4ddf28c390`)
 held the first connection for 275.644 seconds at a 48.75 ms interval, zero
 peripheral latency, and a 420 ms supervision timeout. The link stayed up
@@ -108,9 +108,12 @@ reconnect. Across both links, the board recorded 6,013 connection events,
 timeouts, and zero GATT errors.
 
 Earlier images showed intermittent disconnect reasons `0x08` and `0x22`.
-Their cause remains unexplained, and neither recurred in the current test
-set. Independent connection-event air timing and CH583M board testing
-remain open.
+Neither occurred in the eight cold-start runs or the sustained connection
+test above. A later retest after synchronizing with `main` completed GATT
+operations and reconnect, with BlueZ reporting `0x08` on the first close and
+`0x16` on the second. The retained exchanges recorded LL reason `0x13` and
+local TX completion with the expected ACK header for both. The timeout cause
+and CH583M board validation remain open.
 
 ### Timing and earlier board results
 
@@ -118,6 +121,13 @@ An ESP32-C5 capture at 4 MS/s measured 156 µs from the end of SCAN_REQ to
 SCAN_RSP with the previous 120 µs software command delay. With the current
 114 µs command delay, the measured gaps were 147.25 µs on channel 39 and
 148.75 µs on channel 37.
+
+The nRF Sniffer followed the CH582M data channels across three additional
+BlueZ GATT and reconnect runs. All six local disconnects returned `0x16`.
+Five complete, CRC-valid LL_TERMINATE_IND and peripheral Empty PDU ACK
+pairs had the expected NESN and 146–151 µs end-to-start gaps. Across all
+three captures, 517 adjacent CRC-valid central-to-peripheral packet pairs
+in the same event and channel measured 144–155 µs.
 
 The earlier connect-only fixture passed advertising, connect, hold,
 disconnect, and re-advertise. Its corrected near-budget test completed a

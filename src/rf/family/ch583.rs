@@ -28,7 +28,7 @@ use crate::rf::family::tables::{BbDevInit, Certainty, LleDevInit, RegInit, Rfend
 use crate::rf::isr::IsrState;
 use crate::rf::regs::{self, autocfg, bb, lle, rssi};
 use crate::rf::txrx::{tx_frame_valid, HalfUs, RX_DMA_MIN};
-use crate::rf::{Channel, LinkRadio, PhyMode, Radio, RfCallback, RfEvent, RxState};
+use crate::rf::{Channel, LinkRadio, PhyMode, Radio, Response, RfCallback, RfEvent, RxState};
 use crate::time::InstantUs;
 use crate::{Error, Result};
 
@@ -715,8 +715,13 @@ impl LinkRadio for Ch583Radio {
         Ch583Radio::stop(self, clock)
     }
 
-    unsafe fn respond<T: InstantUs>(&mut self, clock: &T, frame: &[u8], start: u32) -> Result<()> {
+    unsafe fn respond<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        start: u32,
+    ) -> Result<Response> {
         // CH583's basic TX path requires a nonzero completion timeout.
-        unsafe { self.tx_basic(clock, frame, 10_000, Some(start)) }
+        unsafe { self.tx_basic(clock, frame, 10_000, Some(start)) }.map(|()| Response::Completed)
     }
 }

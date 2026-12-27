@@ -23,7 +23,7 @@ use wchble::ll::link::{self, Control, LinkHost, RxResult, Session, X1Snapshot};
 use wchble::rf::family::ch583::{Ch583Radio, LLE_BASE};
 use wchble::rf::regs::{self, lle};
 use wchble::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
-use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio};
+use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio, Response};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use {panic_halt as _, portable_atomic as _};
 
@@ -547,12 +547,8 @@ fn advertise<F: Future>(
                 let start = packet.end.wrapping_add(radio.response_lead_us());
                 // SAFETY: `rsp_buf` is static and unchanged.
                 match unsafe { radio.respond(clock, &rsp_buf.0[..rsp_len], start) } {
-                    Ok(()) => {
-                        inc(11);
-                        if radio.response_unconfirmed() {
-                            inc(62);
-                        }
-                    }
+                    Ok(Response::Completed) => inc(11),
+                    Ok(Response::Unconfirmed) => inc(62),
                     Err(_) => inc(12),
                 }
                 stop(radio, clock, led);
