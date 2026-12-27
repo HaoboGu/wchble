@@ -11,7 +11,7 @@
 
 #[allow(unused_macros)]
 macro_rules! ch58x_common {
-    ($ty:ty, $tx_basic:item $($link:item)*) => {
+    ($ty:ty, $prepare_rx_tx:ident, $tx_basic:item $($link:item)*) => {
         impl $ty {
             /// Build a radio that owns a DMA-capable RX scratch buffer.
             ///
@@ -348,6 +348,8 @@ macro_rules! ch58x_common {
                     self.isr.clear_rx_flags();
                 }
 
+                self.$prepare_rx_tx()?;
+
                 // Follow `LL_ScanSetRF` (the BLE-stack scanner): AA/CRC,
                 // `CRC_AA_CFG` bit 0, PHY mode, then `FREQMODE` off → channel →
                 // direction → RF on → `LLE+0x50 = RX` → `CMD=1`. It never
@@ -434,8 +436,6 @@ macro_rules! ch58x_common {
             )]
             #[inline(never)]
             fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
-                self.isr.response_primed = false;
-                self.isr.response_unconfirmed = false;
                 self.shut();
                 let start = clock.now_us();
                 while unsafe { regs::read(LLE_BASE, lle::CMD) } & 3 != 0 {

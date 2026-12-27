@@ -323,6 +323,8 @@ pub struct SoftRunner {
     bd_addr: [u8; 6],
     /// Address from `LE Set Random Address` / HAL seed; `None` = public BD_ADDR.
     random_addr: Option<[u8; 6]>,
+    /// Legacy advertiser can receive connection requests but cannot answer scans.
+    empty_scan_filter_required: bool,
     /// Own address type selected by `LE Set Advertising Parameters`.
     adv_own_addr_type: u8,
     /// Local RPA, peer resolution and filter accept list.
@@ -416,6 +418,7 @@ impl SoftRunner {
             core::ptr::addr_of_mut!((*dst).le_event_mask).write(0x1f);
             core::ptr::addr_of_mut!((*dst).bd_addr).write(DEFAULT_BD_ADDR);
             core::ptr::addr_of_mut!((*dst).random_addr).write(None);
+            core::ptr::addr_of_mut!((*dst).empty_scan_filter_required).write(false);
             core::ptr::addr_of_mut!((*dst).adv_own_addr_type).write(OWN_ADDR_UNSET);
             core::ptr::addr_of_mut!((*dst).ext_own_addr_type).write(OWN_ADDR_UNSET);
             core::ptr::addr_of_mut!((*dst).privacy).write(Privacy::new());
@@ -444,6 +447,13 @@ impl SoftRunner {
             Self::new_in_place(out.as_mut_ptr());
             out.assume_init()
         }
+    }
+
+    /// Require legacy advertising to use a scan-only filter with an empty
+    /// Filter Accept List. Call during initialization if the RF owner cannot
+    /// send scan responses. Connection requests are still unfiltered.
+    pub fn require_empty_scan_filter(&mut self) {
+        self.empty_scan_filter_required = true;
     }
 
     /// Cap the ACL credits reported by `LE Read Buffer Size`. Values above
@@ -1363,14 +1373,18 @@ impl SoftRunner {
         self.privacy.local_rpa()
     }
 
-    /// One CONNECT_IND: policy 0 accepts and defers, policy 2 decides here.
+    /// One CONNECT_IND: policies 0 and 1 accept and defer, policy 2 decides here.
     pub fn admit_connection(&mut self, address: [u8; 6], random: bool) -> bool {
         self.privacy.admit(address, random)
     }
 
-    /// SCAN_REQ gate: a Network-mode peer may not scan us at its identity
-    /// address (Core 5.4 Vol 6 Part B §6.2.1).
+    /// SCAN_REQ gate for legacy advertising, including Network Privacy Mode
+    /// and scan-only filtering. Policy 1 is supported on air only with an
+    /// empty Filter Accept List, enforced by LE Set Advertising Enable.
     pub fn scan_request_allowed(&self, address: [u8; 6], random: bool) -> bool {
+        if self.privacy.filter_policy() == 1 {
+            return false;
+        }
         if random && is_resolvable(address) {
             return true;
         }
@@ -2635,6 +2649,11 @@ impl SoftRunner {
                 // Legacy and extended advertising are mutually exclusive.
                 if enable && (self.ll.ext_adv.enabled || self.dtm_active()) {
                     Err(HCI_COMMAND_DISALLOWED)
+                } else if enable
+                    && self.empty_scan_filter_required
+                    && (self.privacy.filter_policy() != 1 || self.privacy.fal_len() != 0)
+                {
+                    Err(HCI_COMMAND_DISALLOWED)
                 } else if enable && !self.adv_address_available() {
                     Err(HCI_INVALID_PARAMETERS)
                 } else {
@@ -2888,21 +2907,25 @@ impl SoftRunner {
         if !(0x20..=0x4000).contains(&min) || !(min..=0x4000).contains(&max) {
             return Err(HCI_INVALID_PARAMETERS);
         }
-        // ADV_IND, own address type 0..=3, channel map, and only the filter
-        // policies we implement: 0 (unfiltered) and 2 (connect filter).
-        if params[4] != 0
-            || params[5] > 3
-            || params[14] > 3
-            || params[14] == 1
-            || params[14] == 3
-            || params[13] == 0
-            || params[13] & !7 != 0
-        {
+        // This RF owner supports ADV_IND, own address type 0..=3, and a
+        // nonempty primary advertising channel map.
+        if params[4] != 0 || params[5] > 3 || params[13] == 0 || params[13] & !7 != 0 {
+            return Err(HCI_INVALID_PARAMETERS);
+        }
+        let policy = params[14];
+        if self.empty_scan_filter_required {
+            if policy > 3 {
+                return Err(HCI_INVALID_PARAMETERS);
+            }
+            if policy != 1 {
+                return Err(HCI_UNSUPPORTED_FEATURE);
+            }
+        } else if !matches!(policy, 0 | 2) {
             return Err(HCI_INVALID_PARAMETERS);
         }
         self.ll.adv.interval_slots = min;
         self.ll.adv.channel_map = params[13];
-        self.privacy.set_filter_policy(params[14]);
+        self.privacy.set_filter_policy(policy);
         self.adv_own_addr_type = params[5];
         self.privacy.set_own_addr_type(params[5]);
         self.sync_adv_addr(false);
@@ -5084,6 +5107,72 @@ mod tests {
                 // A rejected policy must not disturb the stored one.
                 assert_eq!(runner.privacy.filter_policy(), 2);
             }
+        });
+    }
+
+    #[test]
+    fn scan_only_empty_filter_allows_connections_and_rejects_scans() {
+        let _guard = test_lock();
+        transport::drain_channels_for_test();
+        let mut runner = SoftRunner::new();
+        runner.require_empty_scan_filter();
+        let mut params = [0u8; 15];
+        params[0..2].copy_from_slice(&0x00a0u16.to_le_bytes());
+        params[2..4].copy_from_slice(&0x00a0u16.to_le_bytes());
+        params[13] = 0x07;
+        let peer = [1, 2, 3, 4, 5, 6];
+        let add_peer = [0, 1, 2, 3, 4, 5, 6];
+
+        pollster::block_on(async {
+            inject_cmd(0x200a, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200a, HCI_COMMAND_DISALLOWED, &[]);
+
+            for policy in [0, 2, 3] {
+                params[14] = policy;
+                inject_cmd(0x2006, &params);
+                runner.serve_one().await;
+                expect_command_complete(0x2006, HCI_UNSUPPORTED_FEATURE, &[]);
+            }
+
+            params[14] = 1;
+            inject_cmd(0x2006, &params);
+            runner.serve_one().await;
+            expect_command_complete(0x2006, HCI_SUCCESS, &[]);
+
+            inject_cmd(0x2011, &add_peer);
+            runner.serve_one().await;
+            expect_command_complete(0x2011, HCI_SUCCESS, &[]);
+            inject_cmd(0x200a, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200a, HCI_COMMAND_DISALLOWED, &[]);
+            assert!(!runner.adv_enabled());
+
+            inject_cmd(0x2010, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x2010, HCI_SUCCESS, &[]);
+            inject_cmd(0x200a, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200a, HCI_SUCCESS, &[]);
+            assert!(runner.adv_enabled());
+            assert_eq!(runner.privacy.filter_policy(), 1);
+            assert!(!runner.scan_request_allowed(peer, false));
+            assert!(!runner.scan_request_allowed([1, 2, 3, 4, 5, 0x46], true));
+            assert!(runner.admit_connection(peer, false));
+
+            inject_cmd(0x2011, &add_peer);
+            runner.serve_one().await;
+            expect_command_complete(0x2011, HCI_COMMAND_DISALLOWED, &[]);
+
+            inject_cmd(0x200a, &[0]);
+            runner.serve_one().await;
+            expect_command_complete(0x200a, HCI_SUCCESS, &[]);
+            inject_cmd(0x0c03, &[]);
+            runner.serve_one().await;
+            expect_command_complete(0x0c03, HCI_SUCCESS, &[]);
+            inject_cmd(0x200a, &[1]);
+            runner.serve_one().await;
+            expect_command_complete(0x200a, HCI_COMMAND_DISALLOWED, &[]);
         });
     }
 

@@ -331,7 +331,7 @@ mod tests {
         fixture
             .controller
             .bridge
-            .connection_updated(39, 0, 500)
+            .connection_updated(0, 39, 0, 500)
             .unwrap();
         fixture.pump_quiet(4);
 
