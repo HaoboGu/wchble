@@ -115,6 +115,15 @@ jobs:
           ref: dc1905c3a576f0eb86e942d4cdcc747e71d10d33
           path: ch5xx-hal
           persist-credentials: false
+      # ch5xx-hal's build script reads chip YAML from ../ch5xx-data/data.
+      - name: Check out ch5xx-data
+        if: matrix.hal != 'ch32-hal'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ch32-rs/ch5xx-data
+          ref: 1729bd98458f63a1b1bc54323e64ca3cb1547e01
+          path: ch5xx-data
+          persist-credentials: false
       - name: Check out ch32-hal
         if: matrix.hal == 'ch32-hal'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

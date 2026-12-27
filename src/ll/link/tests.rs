@@ -1227,7 +1227,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
         let mut arm = [0; 2];
         // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
         let result = unsafe {
-            receive(
+            receive_window(
                 &mut h.radio,
                 &h.clock,
                 &mut h.host,
@@ -1236,6 +1236,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
                 FINISH,
                 64,
                 &mut arm,
+                true,
             )
         };
         assert!(matches!(result, RxResult::Missed), "air_len {air_len}");
@@ -1251,7 +1252,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
     let mut arm = [0; 2];
     // SAFETY: FakeRadio never touches memory after stop; buffers outlive the call.
     let result = unsafe {
-        receive(
+        receive_window(
             &mut h.radio,
             &h.clock,
             &mut h.host,
@@ -1260,6 +1261,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
             FINISH,
             64,
             &mut arm,
+            true,
         )
     };
     assert!(matches!(result, RxResult::Stopped));
