@@ -1484,6 +1484,59 @@ fn unconfirmed_acl_retries_if_no_valid_peer_ack_arrives() {
 }
 
 #[test]
+fn reconnect_starts_fresh_after_an_unconfirmed_acl_and_supervision_timeout() {
+    let mut h = Harness::new();
+    let old_tag = crate::hci::connection::test_tag(0, 1, 9);
+    h.host.acl_tx.push_back(queued_data_acl(old_tag));
+    h.radio.response_unconfirmed = Some(true);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert!(h.host.connected);
+    assert_eq!(h.radio.sent.len(), 1);
+    assert_eq!(h.host.stats[STAT_TX_UNCONFIRMED], 1);
+    assert_eq!(h.host.stats[STAT_TX_OK], 0);
+    assert!(h.host.acked.is_empty());
+
+    let remaining = h
+        .session
+        .conn
+        .supervision_deadline_us()
+        .wrapping_sub(h.clock.now());
+    h.clock.advance(remaining);
+    assert_eq!(h.step(FINISH), Control::Closed(0x08));
+    assert_eq!(h.host.closes, std::vec![0x08]);
+    assert!(h.host.acked.is_empty());
+
+    // Start a new link-layer session as the RF owner would after CONNECT_IND.
+    let now = h.clock.now();
+    h.session = Session::new(
+        params(),
+        false,
+        now.wrapping_add(CONNECT_END),
+        now,
+        [0x22; 12],
+        h.host.local_features(),
+    );
+    let new_tag = crate::hci::connection::test_tag(0, 2, 9);
+    let mut new_acl = queued_data_acl(new_tag);
+    new_acl.bytes[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    h.host.acl_tx.push_back(new_acl);
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.connections, 2);
+    assert_eq!(h.radio.sent[1][0] & 0x0b, 0x02, "new ACL starts at SN=0");
+    assert_eq!(&h.radio.sent[1][2..], &[0x11, 0x22, 0x33, 0x44]);
+    assert!(h.host.acked.is_empty());
+
+    h.radio.push(FakeRadio::frame(empty_with(true, true)));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.host.acked, std::vec![new_tag]);
+    assert_eq!(h.host.closes, std::vec![0x08]);
+}
+
+#[test]
 fn a_response_rejected_before_tx_is_not_eligible_for_peer_ack() {
     for error in [
         crate::Error::Late,

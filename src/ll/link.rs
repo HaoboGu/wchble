@@ -2479,10 +2479,9 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
 }
 
 /// Plan a budgeted close: `(terminate_at, finish)` in the clock's µs. It
-/// reserves one T_terminate (`timeout` plus four intervals) before the cap so
-/// the usual case needs no extension; `step_budget` still holds the cap off a
-/// running T_terminate when the reservation is too short (Core Vol 6 Part B
-/// §5.1.6).
+/// reserves T_terminate (the supervision timeout) plus four connection
+/// intervals for scheduling before the cap. `step_budget` can extend the cap
+/// while T_terminate is running (Core Vol 6 Part B §5.1.6).
 /// `timeout` is in 10 ms units, `interval` in 1.25 ms units.
 pub fn budget_schedule(start_us: u32, budget_us: u32, timeout: u16, interval: u16) -> (u32, u32) {
     let window = u32::from(timeout) * 10_000 + 4 * u32::from(interval) * 1_250;

@@ -55,11 +55,11 @@ fixes. Its diagnostic ELF SHA-256 was
 Each link recorded a local `0x16` close at the five-second diagnostic cap.
 The production ELF for these register fixes was built separately.
 
-## Board result for the response handling changes
+## Board results for response handling and scan filtering
 
-A CH585 central connected to the production CH592 image on LE 1M and
-completed three GATT cycles. CH592 recorded six reads and three writes.
-The production ELF SHA-256 was
+A CH585 central connected to the production CH592 image for `a6522f0` on
+LE 1M and completed three GATT cycles. CH592 recorded six reads and three
+writes. The production ELF SHA-256 was
 `239f22e41d7fd3fb30be0af820ca1c0ccd4393ceb3ef8268f99252d66687ae69`.
 
 A separate diagnostic image missed the same response deadline on three
@@ -68,6 +68,15 @@ those windows and retransmitted with the same NESN. The next response
 matched the staged PDU and advanced the central's NESN. In five-second
 budget runs the peripheral closed with `0x16` after a confirmed peer ACK
 and with `0x22` when the central withheld the ACK.
+
+The production image for `cc49cc7` completed three LE 1M connections with
+the CH585 central, with six GATT reads and three writes. Its ELF SHA-256
+was `78704ef5d60a220d4bb3528d2ba709ab00bcdf5e1247236e69cee5cc9a3abed3`.
+In a separate run of the same scan-filter logic before the final review,
+CH585 sent 70 addressed `SCAN_REQ` frames and detected no matching
+`SCAN_RSP` in 70 receive windows. The CH592 counted 369 advertisements
+and zero HCI command failures. The scanner cannot show whether each
+request reached the CH592.
 
 ## Historical result, 2026-12-25
 
@@ -79,7 +88,7 @@ over 133 events and zero GATT reads and writes. ELF SHA-256
 ## Limits
 
 Board coverage is limited to LE 1M. LE 2M, DLE, the 30-minute duration,
-failed stops and active scanning remain unverified. The CH585 receiver
-verified CRC and PDU bytes in the sampled responses. An LLE completion
-indicates a local hardware event. Peer acknowledgment still depends on
-receiving a valid NESN.
+failed stops and CH592 as an active scanner remain unverified. The CH585
+receiver verified CRC and PDU bytes in the sampled responses. An LLE
+completion indicates a local hardware event. Peer acknowledgment still
+depends on receiving a valid NESN.

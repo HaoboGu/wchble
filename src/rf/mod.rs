@@ -203,8 +203,8 @@ pub trait LinkRadio: Radio {
     /// `Completed` means the backend observed TX completion for this frame.
     /// `Unconfirmed` means the backend submitted this frame and may have
     /// transmitted it, but did not observe completion. In the default
-    /// scheduled TX path, `Timeout` indicates a submitted transmission that
-    /// did not complete in time. `Busy` alone does not establish whether this
+    /// scheduled TX path, a `Timeout` can occur before or after submission,
+    /// depending on the backend. `Busy` alone does not establish whether this
     /// frame was submitted. A backend that knows it was submitted reports
     /// `Unconfirmed` instead.
     ///
