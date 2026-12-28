@@ -16,8 +16,10 @@ SysTick clock. On the 26 KiB part it uses the `small-ram` HCI rings,
 Status: **`board-verified`** for passive extended scanning, AUX follow and
 periodic sync on LE 1M/2M secondary (2026-12-28); see below. CI
 (23/23) links the default and `sync` images and runs the shared host tests.
-Remaining gaps are in
-[BACKLOG](../BACKLOG.md#extended-scanning--capability-parity-phase-2-2026-12-12).
+Active CH592 gates:
+[BACKLOG](../../BACKLOG.md#ch592).
+Optional extended-scan scope beyond this fixture:
+[Deferred / Parked](../../BACKLOG.md#deferred--parked).
 
 ## Build and board run
 
