@@ -1,0 +1,64 @@
+# CH582 Trouble GATT Secure Peripheral
+
+Single-link BLE peripheral on the `ch583` backend combining Trouble Host,
+LE 2M PHY, Data Length Extension (251-byte LL payloads), Channel Selection
+Algorithm #2, LE Secure Connections Just Works bonding in DataFlash, and
+Resolvable Private Address (RPA) privacy.
+
+## Identity and GATT database
+
+- Local name: `wch582-s1`
+- Random-static identity address: `C1:FF:EE:00:00:83` (`C1:FF:EE:00:00:84`
+  when built with `accept-control`)
+- Vendor service `00001000-b0cd-11ec-871f-d45ddf138840`:
+  - `00001001-b0cd-11ec-871f-d45ddf138840`: 4-byte little-endian `u32`
+    (Read, Write, Notify; requires encryption when `secure` is enabled)
+  - `00001002-b0cd-11ec-871f-d45ddf138840` (`accept-control` only): lab-only
+    bond control (`DEL!`, `WIPE`, `FALT`)
+- Nordic UART-style echo service `6e400001-b5a3-f393-e0a9-e50e24dcca9e`
+  (RX `6e400002-...`, TX Notify `6e400003-...`)
+- Persistence: dual-copy bond and client-ATT storage in CH582 DataFlash
+  (`0x0007_0000..0x0007_8000`, last four 256-byte pages); link-layer CCM uses
+  software AES-128; DRBG entropy is seeded from internal ADC temperature noise.
+- Status LED on `PB4` (active-low): slow pulse = advertising, double pulse =
+  connected, triple pulse = fault, long pulse = run complete (120 s default,
+  360 s with `long-run`).
+
+## Feature flags
+
+| Feature | Effect |
+| --- | --- |
+| `privacy` (default) | Enables `secure`, local RPA generation/rotation (900 s), and peer RPA resolution |
+| `secure` | Enables Trouble LESC Just Works pairing, DataFlash bond/CCCD persistence, and ADC entropy seeding |
+| `rpa-fast` | Shortens RPA rotation timeout to 5 s (implies `privacy`) |
+| `fal-filter` | Enables Filter Accept List connection filtering once at least one bond exists (implies `privacy`) |
+| `accept-control` | Exposes the unauthenticated bond-control characteristic (implies `secure`) |
+| `bond-fault` | Enables truncated-write fault injection for dual-copy recovery testing (implies `accept-control`) |
+| `phy-peer` | Leaves LE 2M PHY initiation to the central instead of requesting it after connect |
+| `long-run` | Extends the finite run from 120 s to 360 s |
+
+Build with `--no-default-features` for an unencrypted LE 2M / DLE / CSA #2
+image.
+
+## Build and flash
+
+Place `ch5xx-hal`, `ch5xx-data`, and `trouble` (revision
+`3aa6fd27b89cd5fc35f5c9b4f0c7f66795a14f70`) beside this repository.
+
+```sh
+cd examples/ch582-trouble-gatt
+cargo build --locked --release
+ELF=target/riscv32imc-unknown-none-elf/release/ch582-trouble-gatt
+wlink --chip CH582 flash "$ELF"
+wlink reset --chip CH582
+```
+
+## Verification notes
+
+- Connect from Linux BlueZ (`bluetoothctl`) to `wch582-s1`, pair, and read or
+  write `00001001-b0cd-11ec-871f-d45ddf138840`.
+- Capture over-the-air traffic with an nRF Sniffer to verify LE 2M PHY update
+  and turnaround timing, DLE length exchange, and CSA #2 channel selection.
+- After the run parks, inspect the SRAM telemetry symbols `STATS`,
+  `HOST_STATS`, `X1_STATS`, `PHY_STATS`, `SECURE_STATS`, and
+  `PRIVACY_STATS` over SWD.
