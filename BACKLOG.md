@@ -208,15 +208,125 @@ Work is paused. Two open Basic Peripheral items remain:
 
 ## Phase 1 gate definitions (CH585 Central HOGP)
 
-Retained as the binary acceptance contract for the Central & Dual-role gates
-above. Full prose for each lettered gate (A1–D1) matches the 2026-11-24
-milestone: every named gate passes on the recorded image, or the milestone
-fails. Out of Phase 1: 2M corroboration and DTM, Service Changed, L0
-extraction, OTA, periodic/PAwR/ISO and other optional features.
+Acceptance contract for the Central & Dual-role gates above.
 
-End state: flash the recorded image and reproduce a bonded HID mouse
-end-to-end plus a central+peripheral dual-link round, with evidence archived.
-This is engineering-grade real-device bring-up, not a certification claim.
+The first stage covers tiers 1–2 as one milestone: a central that can host a
+real HID device, after the claimed behavior is compliant. All four blocks are
+required. **Acceptance is binary: every gate below passes on the recorded
+image, or the milestone fails. There is no partial credit and no "known
+limitation" waiver — anything not in scope is excluded before work starts,
+not traded away afterwards.**
+
+Common evidence rule for every gate: same release image with recorded
+`elf_sha256`; scripted peer plus firmware counters, and a capture where the
+gate names one; runner `errors=[]`; `TX_LATE=0`; supervision never expires;
+smoke image restored and exact-name discovery confirmed afterwards.
+
+End state: someone who never worked on the tree can flash the recorded image
+and run the scripts to reproduce a real bonded HID mouse working end-to-end
+and a central+peripheral dual-link round, with the evidence archived. This is
+engineering-grade real-device bring-up, not a certification claim.
+
+- **A. Compliance and flow control.** Issue #9 B6 residue (policy matrix
+  below), X3.3 total ACL credit and `Number of Completed Packets` accounting
+  plus outbound fragmentation and the real Session/scheduler wiring, and the
+  Host poll budget inside security windows.
+- **B. Central security (#27).** Outbound LESC initiation, key distribution,
+  bond save/load, encrypted reconnect from an existing bond, and the failure
+  and deletion paths — **code in PR #35**; hard prerequisite for HOGP because
+  real devices hide reports until the link is encrypted.
+- **C. Central interoperability (#30 and X3 CP gaps).** L2CAP Connection
+  Parameter Update response, LL_CONNECTION_PARAM_REQ consistency,
+  bonded-device reconnect with identity/RPA handling, CP reverse connect order
+  and Create Connection Cancel with a live link — **most code in PR #35**;
+  open items are gate evidence (especially C1/C4).
+- **D. Acceptance vehicle (#29).** HOGP host example: 0x1812 discovery,
+  Report Map read, Report Reference parsing, notification subscription and
+  report decoding — **`hogp` in PR #35**; still needs a peer that exercises
+  every D1 clause.
+
+### Phase 1 gates (each gate is PASS/FAIL on its own)
+
+- **A1 — HCI policy matrix.** Every scan/initiator policy value is either
+  applied exactly as specified or rejected with `0x12`; no value is accepted
+  silently. Required rows: scan policy 0 with Filter_Duplicates (a repeated
+  device address is suppressed even when its payload changed, a second device
+  is still reported, and the window resets only when scanning leaves the
+  Scanning state); scan policy 1 reports only devices in the Filter Accept
+  List, which is locked while active; initiator policy 1 connects to a device
+  from the accept list and ignores Peer_Address; scan policies 2–3 are rejected
+  with `0x12` because Extended Scanner Filter Policies is not advertised, and
+  initiator policies 2–3 are reserved values also rejected with `0x12`.
+  Directed advertising is delivered with event type `0x01` only when TargetA
+  matches this scanner, under every policy (§4.3.3).
+  PASS = 100% of matrix rows, with the applied rows also observed on hardware.
+  Status 2026-12-11: host tests cover the applied rows, duplicate retention
+  across a Filter_Duplicates change, the same-record TargetA rule and
+  network-mode identity admission, but not every policy/role combination;
+  suppression is bounded by the four-entry cache. On CH585 hardware policy 1
+  with/without accept-list membership and Filter_Duplicates on/off were
+  observed (`local-docs/results/ch585-scan-filter-20261210/`). A follow-up
+  round (`local-docs/results/ch585-scan-filter-20261211/`) recorded 335
+  Host-decoded directed reports with a matching TargetA and 0 with a wrong
+  one, one report in each of two 5 s windows separated by stop/re-enable
+  under policy 1, and 1 delivered / 1747 rejected pushes on the current
+  library. FAL modification rejection while scanning and directed behavior
+  under policy 1 remain host-only. Policy 0 repeated suppression is still
+  not clean on the bench:
+  repeated reports are consistent with four-slot cache eviction in the
+  office RF environment, but eviction was not directly traced; only
+  second-device name matches and generic reject counts were observed. Policy
+  2–3 rejection has host evidence only; the gate requires board observation
+  for applied rows, not rejected ones. A1 is not PASS because the full
+  policy-0 applied row and the common recorded-image evidence are incomplete,
+  not because of the rejection rows.
+- **A2 — ACL credit conservation.** With a central and a peripheral link
+  active concurrently, move at least 10,000 LL fragments both ways (Host ACL
+  packets fragmented to the negotiated air length). For each handle, the sum
+  of `Number of Completed Packets` equals the Host ACL packets the controller
+  consumed, the Host never has more advertised buffers outstanding across both
+  links than the controller reports, and no credit leaks or overflows appear.
+  PASS = zero mismatches for both handles.
+- **A3 — Host silence budget.** Outside pairing, every Host poll is at most
+  100 ms. In each pairing window the link uses a 4 s supervision timeout, and
+  the single LESC P-256 poll must stay below 2 s (supervision/2). Core bounds
+  supervision and the 30 s ATT transaction, not the Host poll, so the gate is
+  the measured poll against those bounds. PASS = both bounds hold and no
+  supervision expiry occurs.
+- **B1 — Central encryption.** Against a controlled LESC peripheral,
+  central-initiated security reaches `Encryption Change` status 0 for both a
+  first pairing and a reconnect from the stored bond, 10/10 rounds each;
+  reconnect shows no re-pairing; the bond survives reset; deleting it forces
+  pairing again. PASS = 10/10 in both scenarios, MIC failures 0, encryption
+  procedure errors 0.
+- **B2 — Security failure paths.** Missing key, rejected pairing and
+  deleted-bond reconnect each produce the spec-defined error or termination
+  and never hang. PASS = 3/3 rounds per case.
+- **C1 — Parameter update.** A peripheral-initiated L2CAP Connection Parameter
+  Update receives a response; when accepted the link adopts an interval in
+  the requested range, when refused it keeps the previous parameters, and
+  supervision holds. PASS = 10/10.
+- **C2 — Connection Parameter Request consistency.** Either
+  LL_CONNECTION_PARAM_REQ is not claimed and never used (the peer falls back
+  to L2CAP), or it is implemented and answered per spec. PASS = the feature
+  bit and the observed procedure agree, with no `LL_UNKNOWN_RSP` for anything
+  claimed.
+- **C3 — Bonded reconnect.** From off, a bonded peripheral's advertising is
+  recognised (RPA resolved where used) and connected within 10 s with no user
+  action and no re-pairing. PASS = 10/10.
+- **C4 — CP order and cancel.** Peripheral-first and central-first orders
+  each complete with both links healthy, and Create Connection Cancel with a
+  live link returns Command Complete while that link's error and supervision
+  counters stay unchanged. PASS = 10/10 each.
+- **D1 — HOGP on a real device.** The encrypted link exposes 0x1812; the
+  Report Map reads byte-exact; every input Report Reference is found and
+  subscribed; at least 100 input reports arrive with decoded motion (nonzero
+  dx/dy) and buttons; the device's parameter request ends with the link in
+  its requested range; wake → reconnect → reports works with no user action.
+  PASS = 10/10 rounds without re-pairing.
+
+Out of phase 1: 2M corroboration and DTM, Service Changed, L0 extraction, OTA,
+periodic/PAwR/ISO and the other optional features.
 
 ---
 
@@ -270,8 +380,9 @@ macOS and Android GATT discover/read/write/notify board-verified
 
 ## Passed capability highlights (index)
 
-Not open gates. Pointers only; details live in example READMEs and
-`local-docs/results/*`.
+Not open gates. The full record of completed items (root causes, image hashes,
+test names and evidence paths) and the original text of archived and deferred
+items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d23a3c/BACKLOG.md).
 
 - **CH585:** P3 connect/hold; P4 Trouble Host GATT (macOS/Android); C1
   central; LESC/bonding/privacy; CSA #2 / DLE; LE 2M peripheral subset;
@@ -313,6 +424,12 @@ P4 accept):** first-window misses / late TX vs vendor baseline; RAM/Flash
 placement and always-on counters; repeated multi-platform connect cycles;
 CH585 fake-central address fix; invalid-LL SN/NESN review; Host CID /
 malformed ATT review; longer diagnostic windows / parallel HCI flake.
+
+**CH573 passive observer follow-ups:** a ≥10-minute observation matched against
+a simultaneous sniffer and a second vendor comparison in one phone session;
+about 25% of known-good frames fail the `Done` CRC bit5; multi-frame
+window/interleaving cases; rare skipped TX PDU when the bit9 kick misses its
+500 µs window.
 
 **CH32V208 bring-up residues:** local close at the cap; real stop-failure
 injection; one-off entropy-gate boot failure after erase.
