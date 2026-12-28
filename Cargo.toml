@@ -3,6 +3,7 @@ resolver = "2"
 members = ["."]
 default-members = ["."]
 exclude = [
+    "crates/p256-min",
     "examples/ch32v208-ble",
     "examples/ch32v208-rf-smoke",
     "examples/ch32v208-trouble-adv",

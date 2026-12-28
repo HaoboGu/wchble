@@ -7,6 +7,9 @@
 #![no_std]
 #![no_main]
 
+// Registers the low-stack P-256 ECDH driver with embassy-crypto (secure builds).
+#[cfg(feature = "secure")]
+extern crate p256_min as _;
 use ch5xx_hal as hal;
 use core::cell::Cell;
 use core::future::Future;

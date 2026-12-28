@@ -1,0 +1,23 @@
+[package]
+name = "p256-min"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Minimal low-stack pure-Rust no_std NIST P-256 ECDH, with an optional embassy-crypto driver"
+publish = false
+
+[dependencies]
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+
+[features]
+default = []
+embassy-crypto = ["dep:embassy-crypto"]
+
+[[test]]
+name = "embassy"
+required-features = ["embassy-crypto"]
+
+[dev-dependencies]
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh"] }
+
+[workspace]

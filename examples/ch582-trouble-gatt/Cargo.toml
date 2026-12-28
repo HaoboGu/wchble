@@ -19,6 +19,7 @@ secure = [
     "trouble-host/security",
     "dep:embassy-crypto",
     "dep:embassy-crypto-rustcrypto",
+    "dep:p256-min",
 ]
 # Acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
 # and never part of a product image: it lets any peer in range erase bonds.
@@ -69,10 +70,12 @@ critical-section = "1.2"
 heapless = "0.9"
 # Same pinned Embassy revision as the local Trouble checkout (bt-hci 0.11).
 embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+# P-256 ECDH comes from p256-min (low-stack ladder backend) instead of
+# embassy-crypto-rustcrypto, which costs tens of KiB of flash and several KiB of stack.
+p256-min = { path = "../../crates/p256-min", features = ["embassy-crypto"], optional = true }
 embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true, features = [
     "embassy-crypto-aes128-ecb",
     "embassy-crypto-aes128-cmac",
-    "embassy-crypto-p256-ecdh",
 ] }
 
 [profile.release]
