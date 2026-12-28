@@ -1,0 +1,119 @@
+# WCH BLE / 2.4G MCU Support Matrix
+
+Status: 2026-12-28, `main` @ `d063152`. Per-capability evidence is in [ble-capability-parity.md](ble-capability-parity.md); open work is in [BACKLOG.md](../BACKLOG.md); backend and example navigation is in [FAMILIES.md](../FAMILIES.md).
+
+## Status grades
+
+| Grade | Meaning |
+| --- | --- |
+| `N/A` | Not supported by the hardware |
+| `out-of-scope` | Deliberately not pursued (LE Coded PHY, proprietary 2.4G, OTA/DFU) |
+| `absent` | No implementation, or the backend is still a stub |
+| `code` | Builds or links; no host or board result |
+| `host-tested` | Host tests pass; no board result |
+| `board-verified` | Recorded run on a named board and probe; covers only the recorded subset |
+| `prod-ready` | Meets every exit criterion of a readiness tier below, with long-run and recovery evidence. No chip qualifies yet |
+
+Other markers: `peer-limited`, `SRAM-limited`, `TBD` (not confirmed from an official source).
+
+## Hardware baseline
+
+Flash is the total FlashROM, except CH32V208, whose 480 KB is CodeFlash and excludes its 28 KB bootloader. Clock is the maximum system clock.
+
+| Chip | Core / clock | Bluetooth | PHY | Flash | SRAM | Notable | Official EVT BLE library | wchble backend |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CH570 | QingKe RISC-V3C / 100 MHz | No official BLE support (2.4G only) | 2.4G 1M/2M | 256 KB | 12 KB | AES-128 | None; 2.4G `libCH57xRF.a` | None |
+| CH572 | QingKe RISC-V3C / 100 MHz | BLE 5.0 | 2M/1M | 256 KB | 12 KB | AES-128 | `libCH572BLE_PERI.a` (broadcaster and peripheral roles only) | `ch572` (stub) |
+| CH571 | QingKe RISC-V3A / 60 MHz | BLE 4.2 | 1M | 256 KB | 18 KB | AES-128 | `libCH57xBLE.a` (inferred; no CH571 EVT) | None |
+| CH573 | QingKe RISC-V3A / 60 MHz | BLE 4.2 | 1M | 512 KB | 18 KB | AES-128 | `libCH57xBLE.a` | `ch573` |
+| CH581 | TBD | TBD | TBD | TBD | TBD | TBD | TBD (CH585 EVT HAL has a CH581M branch) | None |
+| CH582M / CH582F | QingKe RISC-V4A / 80 MHz | BLE 5.3 | 2M/1M/500K/125K | 512 KB | 32 KB | AES-128 | `LIBCH58xBLE.a` | `ch583` |
+| CH583M | QingKe RISC-V4A / 80 MHz | BLE 5.3 | 2M/1M/500K/125K | 512 KB | 32 KB | AES-128 | `LIBCH58xBLE.a` | `ch583` |
+| CH584 | QingKe RISC-V3C / 78 MHz | BLE 5.4 | 2M/1M | 512 KB | 96 KB | AES-128, NFC | `libCH58xBLE.a` (CH585 EVT) | None |
+| CH585 | QingKe RISC-V3C / 78 MHz | BLE 5.4 | 2M/1M | 512 KB | 128 KB | AES-128, NFC, USB HS | `libCH58xBLE.a` | `ch585` |
+| CH591 | QingKe RISC-V4C / 80 MHz | BLE 5.4 | 2M/1M | 256 KB | 26 KB | AES-128 | `LIBCH59xBLE.a` (inferred; no CH591 EVT) | None |
+| CH592 | QingKe RISC-V4C / 80 MHz | BLE 5.4 | 2M/1M | 512 KB | 26 KB | AES-128 | `LIBCH59xBLE.a` | `ch592` |
+| CH595 | QingKe RISC-V3C / 80 MHz | BLE 5.4 | 2M/1M | 256 KB | 32 KB | AES-128 | `libCH59xBLE.a` | `ch595` (stub) |
+| CH596 | QingKe RISC-V3C / 80 MHz | BLE 5.4 | 2M/1M | 256 KB | 32 KB | AES-128, 1.5 V supply | CH595 EVT library (inferred) | None |
+| CH587 | QingKe RISC-V3C / 120 MHz (datasheet) or 124 MHz (product page) | BLE 5.4 | BLE 2M/1M; 2.4G up to 4M | 512 KB (CH587M/F/D) / 1 MB (CH587W) | 256 KB | AES-128, AES-CCM, NFC | TBD (no CH587 EVT found) | None |
+| CH32V208 | QingKe V4C / 144 MHz | BLE 5.3 | 2M/1M | 480 KB | 64 KB | CRC unit only; Ethernet, CAN | `libwchble.a` | `ch32v208` |
+
+CH578/CH579 are ARM Cortex-M0 BLE 4.2 parts and are out of scope.
+
+## Official EVT binary library families
+
+Chips that ship the same EVT library are expected to share the same BLE capability ceiling and RF driver, differing mainly in memory, peripherals and package.
+
+| Library family | EVT | Library | Version string | Size (bytes) | SHA-256 (first 12) | wchble backend |
+| --- | --- | --- | --- | --- | --- | --- |
+| CH570 (2.4G-only) | CH572EVT | `libCH57xRF.a` | `CH57x_RF_BASIC_LIB_V1.2.0` | 24,044 | `dbc7d38e7a78` | None |
+| CH572 | CH572EVT | `libCH572BLE_PERI.a` | `CH572_BLE_PERI_LIB_V1.4.1009` | 611,066 | `87239b97db19` | `ch572` (stub) |
+| CH571/CH573 | CH573EVT | `libCH57xBLE.a` | `CH57x_BLE_LIB_V2.20` | 879,748 | `419224cc2866` | `ch573` |
+| CH582/CH583 | CH583EVT | `LIBCH58xBLE.a` | `CH58x_BLE_LIB_V2.13` | 1,144,872 | `13bd910bc647` | `ch583` |
+| CH584/CH585 | CH585EVT | `libCH58xBLE.a` | `CH585_BLE_LIB_V1.5.1109` | 1,400,364 | `ad9798cb7ea3` | `ch585` |
+| CH584/CH585 | CH585EVT | `libCH58xBLE_PERI.a` | `CH585_BLE_LIB_V1.5.1109` | 1,132,360 | `2e009252ad36` | `ch585` |
+| CH591/CH592 | CH592EVT | `LIBCH59xBLE.a` | `CH59x_BLE_LIB_V1.4.4` | 1,201,408 | `d2027de9e84b` | `ch592` |
+| CH595/CH596 | CH595EVT | `libCH59xBLE.a` | `CH59x_BLE_LIB_V1.0.3` | 1,137,654 | `380f70e53741` | `ch595` (stub) |
+| CH32V208 | CH32V20x EVT | `libwchble.a` | `CH32V20x_BLE_LIB_V1.40` | 1,217,020 | `30ae6bbe3f06` | `ch32v208` |
+
+Findings:
+
+- **Same name, different library.** CH592 and CH595 both ship `libCH59xBLE.a`, but the binaries and versions differ. CH583 and CH585 libraries both carry `CH58xBLE` in the name and are also different binaries.
+- **CH584 vs CH585.** Both link the same `.a`, but the fixed-library ROM images `CH584BLE_ROMx.hex` and `CH585BLE_ROMx.hex` differ: about 94.3% of bytes at shared addresses match.
+- **Low-level objects differ across families.** `bb.o`, `lle.o`, `rfend.o` and `ll_core.o` have distinct hashes in every EVT. All BLE libraries export the same low-level entry points (`BLE_LibInit`, `BB_DevInit`, `LLE_DevInit`, `RFEND_DevInit`, `LL_Init`). Exported-symbol overlap is 91–96% among the CH582/CH583, CH591/CH592, CH595/CH596 and CH32V208 libraries, 85–89% between CH584/CH585 and those, and lower for CH571/CH573 and CH572. Shared APIs do not mean identical drivers.
+- **Grouping evidence.** CH582 and CH583: the openwch/ch582 and openwch/ch583 repository trees are identical. CH571/CH573, CH591/CH592 and CH595/CH596: shared datasheet and SFR chip IDs; the CH595 library header names CH595/CH596 and the CH595EVT project type is `CH595/6`. CH571, CH591 and CH596 have no separate EVT, so their grouping is inferred.
+- **CH572 supports the broadcaster and peripheral roles only.** The openwch/ch570 README says the BLE role can only be initialized as a broadcaster or a peripheral. Its library has no central, master, initiator or observer objects and exports `GAPRole_PeripheralStartDevice` and `GAPRole_BroadcasterSetCB`; the CH572EVT BLE examples are peripheral examples.
+- **CH570** has no official BLE support and uses only the 2.4G RF library, which contains RF objects and no link-layer or host objects.
+- The fixed-library ROM images carry the same version string as their library. The CH595 ROM image is linked in the `0xC000` address range; the other families use `0x40000`/`0x50000`. The BLE register window is at `+C000H` in every SFR header (`+C000H–DFFFH` on CH585, `+C000H–D3FFH` elsewhere).
+- **Driver count.** There are seven BLE library families. wchble has working backends for five; CH572 and CH595/CH596 are stubs. Sibling chips (CH571, CH582, CH584, CH591, CH596) should not need a new RF driver, but only CH582M has its own board record.
+- CH585 and CH592 share wchble's CH58x/CH59x radio runtime even though their official libraries are different families.
+
+## Chip × capability matrix
+
+| Capability | CH572 | CH573 | CH582M | CH583M | CH585 | CH592 | CH595 | CH32V208 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| RF smoke | `absent` | `board-verified` | `board-verified` | Unverified (no CH583M board run) | `board-verified` | `board-verified` | `absent` | `board-verified` |
+| Legacy advertising / scanning | `absent` | `board-verified` | `board-verified` | Unverified (no CH583M board run) | `board-verified` | `board-verified` | `absent` | `board-verified` |
+| Peripheral connection | `absent` | `board-verified` | `board-verified` | Unverified (no CH583M board run) | `board-verified` | `board-verified` | `absent` | `board-verified` |
+| Trouble Host / GATT | `absent` | `board-verified` | `board-verified` | Unverified (no CH583M board run) | `board-verified` | `board-verified` (LE 1M, #67) | `absent` | `board-verified` |
+| Reconnect and long-run stability | `absent` | Open: reconnect, deadline expiry, stop-timeout notification | Reconnect passed, 275.6 s hold; intermittent disconnect timeouts under investigation | Unverified (no CH583M board run) | Partial: 360 s run passed; long-run item open | Unverified | `absent` | Partial: long-run item open |
+| LESC security and bonding | `absent` | `absent` | Unverified | Unverified (no CH583M board run) | `board-verified` | Unverified | `absent` | `board-verified` |
+| Privacy (RPA / FAL) | `absent` | `absent` | Unverified | Unverified (no CH583M board run) | `board-verified` | Unverified | `absent` | `board-verified` |
+| LE 2M connection | `absent` | `N/A` | Backend accepts 1M only | Backend accepts 1M only | `board-verified` | `code` | `absent` | `board-verified` |
+| DLE / CSA #2 | `absent` | Unverified | Unverified | Unverified (no CH583M board run) | `board-verified` | Unverified | `absent` | `board-verified` |
+| Central role | `absent` | `absent` | `absent` | `absent` | `board-verified` | Unverified | `absent` | `board-verified` |
+| Dual role / multi-link | `absent` | `absent` | `absent` | `absent` | 1P+1C `board-verified`; 1P+3C `host-tested`, `peer-limited` | Not enabled | `absent` | 1P+1C `board-verified`; 1P+3C `SRAM-limited` |
+| Extended / periodic advertising | `absent` | `N/A` | Unverified | Unverified (no CH583M board run) | `board-verified` | Unverified | `absent` | `board-verified` |
+| Extended scan / periodic sync | `absent` | `code` | Unverified | Unverified (no CH583M board run) | `board-verified` | `board-verified` (#70) | `absent` | `board-verified` |
+| HID / HOGP | `absent` | `absent` | `absent` | `absent` | Peripheral HID `board-verified`; central HOGP partial | `absent` | `absent` | Peripheral HID `board-verified`; central HOGP `code` |
+| DTM | `absent` | Not done | Unverified | Unverified (no CH583M board run) | `board-verified` | Unverified | `absent` | `board-verified` |
+| Proprietary 2.4G | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` |
+| OTA / DFU | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `code`; BLE DFU deferred | `out-of-scope` | `out-of-scope` | `out-of-scope` |
+| LE Coded PHY | `N/A` | `N/A` | `out-of-scope` | `out-of-scope` | `N/A` | `N/A` | `N/A` | `N/A` |
+
+OTA/DFU is deferred because the secure image (345,384 B) exceeds the 216 KiB slot.
+
+## Product-readiness tiers
+
+| Tier | Exit criteria |
+| --- | --- |
+| **Basic Peripheral** | Connectable legacy advertising with SCAN_RSP; Trouble Host GATT discovery, read, write and notify against at least two peer types; automatic re-advertising and at least 10 reconnects; disconnect, supervision timeout and local deadline expiry reported to the Host and recovered; a finite long run (suggested 30 minutes or more) without supervision loss or panic; recorded image hash, probe, peer and failures |
+| **Secure Peripheral** | Basic Peripheral, plus LESC pairing and bonding, encrypted reconnect from a bond, re-pairing after bond deletion, privacy (RPA rotation, FAL), connection parameter update, CSA #2, and LE 2M and DLE where the hardware supports them |
+| **Central & Advanced** | Secure Peripheral, plus central connection and GATT client, central-side LESC/HOGP, dual role (1P+1C), and, as the product requires, multi-link, extended/periodic advertising, extended scan/sync and DTM |
+
+| Chip | Current position | Remaining gaps |
+| --- | --- | --- |
+| CH585 | Features cover Secure Peripheral and most of Central & Advanced; not `prod-ready` | Long-run stability and supervision-timeout recovery. Central HOGP milestone still open: peripheral-initiated parameter update response, the parameter-request clause of the real-device HOGP test, dual-role connect order and cancel with a live link, scan policy 0 duplicate filtering, and two-link ACL credit streaming on hardware. Issue #9: scan/filter policy application, initiator handling of resolved identity addresses, and the TX timeout quiescence / hardware ownership audit. 1P+3C is `peer-limited` |
+| CH32V208 | Features cover Secure Peripheral; Central & Advanced partial | Same library-level long-run and recovery items. HOGP/LESC central builds but is not board-verified; dual-role crate split not re-run; 1P+3C `SRAM-limited` |
+| CH592 | Close to Basic Peripheral | Reconnect count, 30-minute Host budget, naturally lost TX completions, failed stops, and connect-only peripheral connection-event items. For Secure Peripheral: LE 2M connection, DLE, security/privacy |
+| CH582M | Close to Basic Peripheral | Root cause of intermittent disconnect timeouts; multiple peers and long run not recorded. Security/privacy unverified; backend is 1M only. CH583M not run on a board |
+| CH573 | Close to Basic Peripheral | Reconnect and deadline expiry unverified; cause of intermittent connection failures and disconnect panics unknown; Host notification after an unconfirmed stop not observed on hardware; work paused. BLE 4.2 has no 2M |
+
+## Sources and open questions
+
+Hardware: WCH datasheets CH572/CH570 V1.0, CH573/CH571 V2.3, CH583/CH582 V1.9, CH585/CH584 V1.6, CH592/CH591 V1.9, CH595 V1.1, CH587/CH586 V1.0, CH32V208 V2.6, and the wch.cn product pages. EVT libraries: openwch/ch570, ch583, ch585, ch592, ch32v20x, plus the local CH573EVT, CH595EVT and CH585EVT copies.
+
+- **CH581:** no official product page or datasheet entry. CH585 EVT and the product guide suggest a CH585-family BLE 5.4 part; memory, PHY and library are TBD.
+- **CH584X:** flash entry in the selection table looks misprinted.
+- **CH32V208:** hardware AES for BLE link encryption is TBD.
+- **CH587:** library family TBD; no EVT found.

@@ -28,7 +28,9 @@ For chip-specific code, examples and roadmap scope, see [chip and family navigat
 Open work and acceptance gates are in [BACKLOG](BACKLOG.md). The
 [BLE capability parity map](docs/ble-capability-parity.md) compares the WCH
 official EVT example surface with what this repository actually implements,
-with per-chip evidence grades.
+with per-chip evidence grades. The
+[support matrix](docs/support-matrix.md) summarizes chip hardware, EVT library
+families, capability grades, and product-readiness tiers.
 
 The connected CH57x bring-up board is **CH573** (recorded probe
 `1a86:8010:5CED8F06E1D2`); CH572 is a separate chip, not this board.
@@ -243,7 +245,8 @@ branch adds a four-slot 1P+3C link table (`multi-link`; host-tested, CH585
 board round peer-limited), extended scanning and periodic sync on CH585
 (board-verified against CH32V208 fixtures), and SoftRunner LE Direct Test
 Mode (CH585 RX vs V208 TX, 1M/2M). Capability grades and open items:
-[docs/ble-capability-parity.md](docs/ble-capability-parity.md) and
+[docs/ble-capability-parity.md](docs/ble-capability-parity.md),
+[docs/support-matrix.md](docs/support-matrix.md), and
 [`BACKLOG.md`](BACKLOG.md).
 
 ## License

@@ -10,7 +10,9 @@ state the scope and evidence of each example. Source and dated evidence decide
 any conflict; a merged PR alone does not close a gate. The
 [BLE capability parity map](docs/ble-capability-parity.md) maps the WCH
 official EVT example surface to the implementation and states the evidence
-grade and gap for each row.
+grade and gap for each row. The
+[support matrix](docs/support-matrix.md) summarizes chip hardware, EVT library
+families, capability grades, and product-readiness tiers.
 
 | Chip / feature | Backend | Example and evidence entry | Roadmap |
 | --- | --- | --- | --- |
