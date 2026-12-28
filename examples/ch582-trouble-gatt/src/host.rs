@@ -6,13 +6,16 @@ use core::future::pending;
 
 use embassy_futures::join::join;
 #[cfg(feature = "secure")]
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select3, Either3};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 #[cfg(feature = "secure")]
 use embassy_time::{Duration, Instant, Timer};
+#[cfg(feature = "fal-filter")]
 use heapless::Vec;
+use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
+#[cfg(feature = "secure")]
 pub const LOCAL_NAME: &[u8] = b"wch582-s1";
 #[allow(dead_code)]
 pub const SERVICE_UUID_TEXT: &str = "00001000-b0cd-11ec-871f-d45ddf138840";
@@ -22,12 +25,6 @@ pub const SERVICE_UUID: Uuid =
     Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 pub const VALUE_UUID: Uuid =
     Uuid::new_long(0x00001001_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
-pub const UART_SERVICE_UUID: Uuid =
-    Uuid::new_long(0x6e400001_b5a3_f393_e0a9_e50e24dcca9eu128.to_le_bytes());
-pub const UART_RX_UUID: Uuid =
-    Uuid::new_long(0x6e400002_b5a3_f393_e0a9_e50e24dcca9eu128.to_le_bytes());
-pub const UART_TX_UUID: Uuid =
-    Uuid::new_long(0x6e400003_b5a3_f393_e0a9_e50e24dcca9eu128.to_le_bytes());
 
 // CH582 secure-peripheral identities, distinct from `ch582-peripheral`.
 // The address is fixed: the bond store answers the peer's old LTK.
@@ -46,6 +43,12 @@ pub const BOND_CONTROL_UUID: Uuid =
 const BOND_CAPACITY: usize = crate::bond::MAX_BONDS;
 #[cfg(not(feature = "secure"))]
 const BOND_CAPACITY: usize = 10;
+
+// The GATT example uses ATT on its fixed L2CAP CID and has one strict
+// peripheral link. One dynamically allocatable L2CAP channel is therefore
+// sufficient and avoids reserving another large channel queue in SRAM.
+type Resources = HostResources<DefaultPacketPool, 1, 1, 1, BOND_CAPACITY>;
+static RESOURCES: StaticCell<Resources> = StaticCell::new();
 
 #[cfg(feature = "secure")]
 const VALUE_PERMISSION: PermissionLevel = PermissionLevel::EncryptionRequired;
@@ -140,18 +143,12 @@ pub const STAT_CONNECTIONS: usize = 1;
 pub const STAT_DISCONNECTS: usize = 2;
 pub const STAT_READS: usize = 3;
 pub const STAT_WRITES: usize = 4;
-pub const STAT_NOTIFICATIONS: usize = 5;
 pub const STAT_VALUE: usize = 6;
 pub const STAT_ERRORS: usize = 7;
 pub const STAT_LAST_ERROR: usize = 8;
 pub const STAT_OTHER: usize = 9;
 pub const STAT_SUBSCRIBED: usize = 10;
 pub const STAT_ADVERTISE_ATTEMPTS: usize = 11;
-pub const STAT_UART_WRITES: usize = 12;
-pub const STAT_UART_NOTIFICATIONS: usize = 13;
-pub const STAT_UART_LEN: usize = 14;
-#[allow(dead_code)]
-pub const STAT_CONN_PARAMS: usize = 15;
 #[cfg(feature = "secure")]
 pub const STAT_SECURITY: usize = 15;
 #[cfg(feature = "secure")]
@@ -235,20 +232,68 @@ async fn fatal(stats: &HostStats, stage: u32) -> ! {
     match pending::<Infallible>().await {}
 }
 
-/// Single-link peripheral host.
-pub async fn run(
+struct Gatt<'a> {
+    server: AttributeServer<'a, NoopRawMutex, DefaultPacketPool, 5, 1>,
+    value: Characteristic<u32>,
+    #[cfg(feature = "accept-control")]
+    control: Characteristic<[u8; 4]>,
+}
+
+// Keep the temporary AttributeTable out of the pinned Host future.
+#[inline(never)]
+fn build_gatt<'a>(
+    storage: &'a mut [u8; 4],
+    #[cfg(feature = "accept-control")] control_storage: &'a mut [u8; 4],
+) -> Gatt<'a> {
+    // Keep only the services required by this fixture. The table lives in the
+    // pinned Host future, so each unused attribute directly costs stack.
+    let mut table: AttributeTable<'_, NoopRawMutex, 5> = AttributeTable::new();
+    let mut vendor = table.add_service(Service::new(SERVICE_UUID));
+    let value: Characteristic<u32> = vendor
+        .add_characteristic(
+            VALUE_UUID,
+            [CharacteristicProp::Read, CharacteristicProp::Write],
+            0u32,
+            storage,
+        )
+        .read_permission(VALUE_PERMISSION)
+        .write_permission(VALUE_PERMISSION)
+        .build();
+    // Unauthenticated lab commands: DEL! / WIPE / FALT. Acceptance images only.
+    #[cfg(feature = "accept-control")]
+    let control: Characteristic<[u8; 4]> = vendor
+        .add_characteristic(
+            BOND_CONTROL_UUID,
+            [CharacteristicProp::Write],
+            [0u8; 4],
+            control_storage,
+        )
+        .build();
+    vendor.build();
+
+    Gatt {
+        server: AttributeServer::new(table),
+        value,
+        #[cfg(feature = "accept-control")]
+        control,
+    }
+}
+
+pub type HostStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
+
+// Trouble generates its LESC public key during initialization. Finish that
+// work before allocating the large firmware futures.
+#[inline(never)]
+pub fn init(
     controller: wchble::hci::SoftController,
-    stats: &HostStats,
     address: [u8; 6],
     #[cfg_attr(not(feature = "privacy"), allow(unused_variables))] local_irk: Option<[u8; 16]>,
     #[cfg_attr(not(feature = "privacy"), allow(unused_variables))] rpa_timeout_secs: u32,
-) -> ! {
-    stats.phase(PHASE_STARTING);
-    let mut resources: HostResources<DefaultPacketPool, 1, 2, 1, BOND_CAPACITY> =
-        HostResources::new();
+) -> HostStack {
+    let resources = RESOURCES.init_with(Resources::new);
     #[allow(unused_mut)]
     let mut builder =
-        trouble_host::new(controller, &mut resources).set_random_address(Address::random(address));
+        trouble_host::new(controller, resources).set_random_address(Address::random(address));
     #[cfg(feature = "privacy")]
     if let Some(irk) = local_irk {
         if let Some(key) = IdentityResolvingKey::from_le_bytes(irk) {
@@ -265,6 +310,12 @@ pub async fn run(
             Err(_) => crate::bond::bump(crate::bond::STAT_ADD_BOND_FAIL),
         }
     }
+    stack
+}
+
+/// Single-link peripheral host.
+pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
+    stats.phase(PHASE_STARTING);
     #[cfg(feature = "accept-control")]
     let remove_all_bonds = || {
         let identities = stack.with_bond_information(|bonds| {
@@ -281,71 +332,19 @@ pub async fn run(
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
 
-    let appearance = [0u8, 0];
     let mut storage = [0u8; 4];
     #[cfg(feature = "accept-control")]
     let mut control_storage = [0u8; 4];
-    let mut uart_rx_storage = [0u8; 4];
-    let mut uart_tx_storage = [0u8; 4];
-    let mut table: AttributeTable<'_, NoopRawMutex, 32> = AttributeTable::new();
-    let mut gap = table.add_service(Service::new(0x1800u16));
-    gap.add_characteristic_ro(0x2a00u16, LOCAL_NAME);
-    gap.add_characteristic_ro(0x2a01u16, &appearance);
-    gap.build();
-    table.add_service(Service::new(0x1801u16)).build();
-
-    let mut info = table.add_service(Service::new(0x180Au16));
-    info.add_characteristic_ro(0x2a29u16, "wchble");
-    info.add_characteristic_ro(0x2a24u16, "ch582-trouble-gatt");
-    info.add_characteristic_ro(0x2a26u16, "0.1");
-    info.build();
-
-    let mut vendor = table.add_service(Service::new(SERVICE_UUID));
-    let value: Characteristic<u32> = vendor
-        .add_characteristic(
-            VALUE_UUID,
-            [
-                CharacteristicProp::Read,
-                CharacteristicProp::Write,
-                CharacteristicProp::Notify,
-            ],
-            0u32,
-            &mut storage,
-        )
-        .read_permission(VALUE_PERMISSION)
-        .write_permission(VALUE_PERMISSION)
-        .build();
-    // Unauthenticated lab commands: DEL! / WIPE / FALT. Acceptance images only.
-    #[cfg(feature = "accept-control")]
-    let control: Characteristic<[u8; 4]> = vendor
-        .add_characteristic(
-            BOND_CONTROL_UUID,
-            [CharacteristicProp::Write],
-            [0u8; 4],
-            &mut control_storage,
-        )
-        .build();
-    vendor.build();
-
-    let mut uart = table.add_service(Service::new(UART_SERVICE_UUID));
-    let uart_rx: Characteristic<Vec<u8, 64>> = uart
-        .add_characteristic(
-            UART_RX_UUID,
-            [CharacteristicProp::Write],
-            Vec::new(),
-            &mut uart_rx_storage,
-        )
-        .build();
-    let uart_tx: Characteristic<Vec<u8, 64>> = uart
-        .add_characteristic(
-            UART_TX_UUID,
-            [CharacteristicProp::Notify],
-            Vec::new(),
-            &mut uart_tx_storage,
-        )
-        .build();
-    uart.build();
-    let server = AttributeServer::<NoopRawMutex, DefaultPacketPool, 32, 1>::new(table);
+    let Gatt {
+        server,
+        value,
+        #[cfg(feature = "accept-control")]
+        control,
+    } = build_gatt(
+        &mut storage,
+        #[cfg(feature = "accept-control")]
+        &mut control_storage,
+    );
 
     let runner_task = async {
         use core::fmt::Write;
@@ -369,21 +368,6 @@ pub async fn run(
             Ok(len) => len,
             Err(_) => fatal(stats, 2).await,
         };
-        let mut scan_data = [0u8; 31];
-        let scan_len = match AdStructure::encode_slice(
-            &[AdStructure::CompleteLocalName(LOCAL_NAME)],
-            &mut scan_data,
-        ) {
-            Ok(len) => len,
-            Err(_) => fatal(stats, 3).await,
-        };
-        #[cfg(feature = "secure")]
-        let mut att_shadow = crate::client_att::shadow_from_boot();
-        #[cfg(feature = "secure")]
-        crate::client_att::set(
-            crate::client_att::STAT_SHADOW_RECORDS,
-            att_shadow.len() as u32,
-        );
         loop {
             stats.phase(PHASE_ADVERTISING);
             stats.inc(STAT_ADVERTISE_ATTEMPTS);
@@ -457,7 +441,7 @@ pub async fn run(
                     &adv_params,
                     Advertisement::ConnectableScannableUndirected {
                         adv_data: &adv_data[..adv_len],
-                        scan_data: &scan_data[..scan_len],
+                        scan_data: &[],
                     },
                 )
                 .await
@@ -477,18 +461,40 @@ pub async fn run(
                 Ok(connection) => connection,
                 Err(_) => fatal(stats, 6).await,
             };
-            #[cfg(feature = "secure")]
-            crate::client_att::restore(&server, &connection, &att_shadow);
             stats.inc(STAT_CONNECTIONS);
             stats.phase(PHASE_CONNECTED);
             stats.set(STAT_SUBSCRIBED, 0);
-            // Request 2M once the link exists. The controller queues the
-            // procedure until the LL can carry it. `phy-peer` leaves the
-            // request to the central so the two cannot collide.
-            #[cfg(not(feature = "phy-peer"))]
+            // LESC's synchronous P-256 shared-secret calculation takes longer
+            // than BlueZ's default 420 ms supervision timeout. Use the LL
+            // Connection Parameters Request procedure to secure enough link
+            // margin before starting pairing.
+            #[cfg(feature = "secure")]
+            {
+                let params = RequestedConnParams {
+                    min_connection_interval: Duration::from_millis(30),
+                    max_connection_interval: Duration::from_millis(50),
+                    max_latency: 0,
+                    min_event_length: Duration::from_millis(0),
+                    max_event_length: Duration::from_millis(0),
+                    supervision_timeout: Duration::from_millis(2_000),
+                };
+                if connection
+                    .raw()
+                    .update_connection_params(stack, &params)
+                    .await
+                    .is_err()
+                {
+                    stats.error(21);
+                }
+            }
+            // Request 2M once the link exists. The secure build waits for the
+            // Connection Parameters Request procedure to finish so the PHY
+            // update cannot collide with it. `phy-peer` leaves the request to
+            // the central so the two cannot collide.
+            #[cfg(all(not(feature = "secure"), not(feature = "phy-peer")))]
             if connection
                 .raw()
-                .set_phy(&stack, PhyKind::Le2M)
+                .set_phy(stack, PhyKind::Le2M)
                 .await
                 .is_err()
             {
@@ -497,9 +503,27 @@ pub async fn run(
             #[cfg(feature = "secure")]
             let mut security_deadline =
                 Some(Instant::now() + Duration::from_millis(SECURITY_REQUEST_DELAY_MS));
-            #[cfg(feature = "secure")]
-            let mut cccd_written = false;
+            #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
+            let mut phy_request = Some(Instant::now() + Duration::from_millis(1_500));
+            #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
+            let mut phy_in_flight = false;
+            #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
+            let mut phy_attempts = 0u8;
             loop {
+                #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
+                if phy_request.is_some_and(|deadline| Instant::now() >= deadline) {
+                    phy_request = None;
+                    if !phy_in_flight && phy_attempts < 3 {
+                        phy_attempts += 1;
+                        match connection.raw().set_phy(stack, PhyKind::Le2M).await {
+                            Ok(()) => phy_in_flight = true,
+                            Err(_) => {
+                                stats.error(18);
+                                phy_request = Some(Instant::now() + Duration::from_millis(200));
+                            }
+                        }
+                    }
+                }
                 #[cfg(feature = "secure")]
                 if security_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     security_deadline = None;
@@ -519,15 +543,30 @@ pub async fn run(
                 }
                 #[cfg(feature = "secure")]
                 let event = {
-                    let timer = async {
+                    let security_timer = async {
                         match security_deadline {
                             Some(deadline) => Timer::at(deadline).await,
                             None => pending::<()>().await,
                         }
                     };
-                    match select(connection.next(), timer).await {
-                        Either::First(event) => Some(event),
-                        Either::Second(()) => None,
+                    #[cfg(not(feature = "phy-peer"))]
+                    let phy_timer = async {
+                        match phy_request {
+                            Some(deadline) => Timer::at(deadline).await,
+                            None => pending::<()>().await,
+                        }
+                    };
+                    #[cfg(not(feature = "phy-peer"))]
+                    match select3(connection.next(), security_timer, phy_timer).await {
+                        Either3::First(event) => Some(event),
+                        Either3::Second(()) => None,
+                        Either3::Third(()) => continue,
+                    }
+                    #[cfg(feature = "phy-peer")]
+                    match select3(connection.next(), security_timer, pending::<()>()).await {
+                        Either3::First(event) => Some(event),
+                        Either3::Second(()) => None,
+                        Either3::Third(()) => continue,
                     }
                 };
                 #[cfg(not(feature = "secure"))]
@@ -537,20 +576,12 @@ pub async fn run(
                 };
                 match event {
                     GattConnectionEvent::Disconnected { .. } => {
-                        #[cfg(feature = "secure")]
-                        crate::client_att::snapshot(
-                            &server,
-                            &connection,
-                            &mut att_shadow,
-                            cccd_written,
-                        );
                         stats.inc(STAT_DISCONNECTS);
                         stats.set(STAT_SUBSCRIBED, 0);
                         break;
                     }
                     GattConnectionEvent::Gatt { event } => {
                         let mut wrote_value = false;
-                        let mut wrote_uart = false;
                         #[cfg(feature = "accept-control")]
                         let mut wrote_control = false;
                         match &event {
@@ -560,39 +591,16 @@ pub async fn run(
                             GattEvent::Write(event) if event.handle() == value.handle => {
                                 wrote_value = true;
                             }
-                            GattEvent::Write(event) if event.handle() == uart_rx.handle => {
-                                wrote_uart = true;
-                            }
                             #[cfg(feature = "accept-control")]
                             GattEvent::Write(event) if event.handle() == control.handle => {
                                 wrote_control = true;
                             }
                             _ => stats.inc(STAT_OTHER),
                         }
-                        #[cfg(feature = "secure")]
-                        let wrote_cccd = match &event {
-                            GattEvent::Write(event) => {
-                                value.cccd_handle == Some(event.handle())
-                                    || uart_tx.cccd_handle == Some(event.handle())
-                            }
-                            _ => false,
-                        };
                         match event.accept() {
                             Ok(reply) => reply.send().await,
                             Err(_) => fatal(stats, 7).await,
                         }
-                        #[cfg(feature = "secure")]
-                        if wrote_cccd {
-                            cccd_written = true;
-                            crate::client_att::snapshot(
-                                &server,
-                                &connection,
-                                &mut att_shadow,
-                                true,
-                            );
-                        }
-                        let subscribed = value.should_notify(&connection);
-                        stats.set(STAT_SUBSCRIBED, u32::from(subscribed));
                         if wrote_value {
                             let current = match connection.get(&value) {
                                 Ok(current) => current,
@@ -600,26 +608,6 @@ pub async fn run(
                             };
                             stats.inc(STAT_WRITES);
                             stats.set(STAT_VALUE, current);
-                            if subscribed {
-                                match value.notify(&connection, &current, false).await {
-                                    Ok(()) => stats.inc(STAT_NOTIFICATIONS),
-                                    Err(_) => stats.error(9),
-                                }
-                            }
-                        }
-                        if wrote_uart {
-                            let bytes = match connection.get(&uart_rx) {
-                                Ok(bytes) => bytes,
-                                Err(_) => fatal(stats, 11).await,
-                            };
-                            stats.inc(STAT_UART_WRITES);
-                            stats.set(STAT_UART_LEN, bytes.len() as u32);
-                            if uart_tx.should_notify(&connection) {
-                                match uart_tx.notify(&connection, &bytes, false).await {
-                                    Ok(()) => stats.inc(STAT_UART_NOTIFICATIONS),
-                                    Err(_) => stats.error(12),
-                                }
-                            }
                         }
                         #[cfg(feature = "accept-control")]
                         if wrote_control {
@@ -634,14 +622,12 @@ pub async fn run(
                                     remove_all_bonds();
                                     crate::bond::set_rl_expected(&[]);
                                     crate::bond::signals().discard_pending();
-                                    crate::client_att::clear_shadow(&mut att_shadow);
                                     crate::bond::signals().delete.set(true);
                                 }
                                 b"WIPE" => {
                                     remove_all_bonds();
                                     crate::bond::set_rl_expected(&[]);
                                     crate::bond::signals().discard_pending();
-                                    crate::client_att::clear_shadow(&mut att_shadow);
                                     crate::bond::signals().wipe.set(true);
                                 }
                                 b"FALT" => crate::bond::signals().fault.set(true),
@@ -651,7 +637,7 @@ pub async fn run(
                     }
                     #[allow(clippy::collapsible_match)]
                     GattConnectionEvent::RequestConnectionParams(request) => {
-                        if request.reject(&stack).await.is_err() {
+                        if request.reject(stack).await.is_err() {
                             stats.error(10);
                         }
                     }
@@ -671,14 +657,6 @@ pub async fn run(
                             });
                             crate::bond::set_rl_expected_from_snapshot(&snapshot);
                             crate::bond::signals().set_pending(snapshot);
-                            if cccd_written {
-                                crate::client_att::snapshot(
-                                    &server,
-                                    &connection,
-                                    &mut att_shadow,
-                                    true,
-                                );
-                            }
                         } else {
                             crate::bond::bump(crate::bond::STAT_PAIRS_WITHOUT_BOND);
                         }
@@ -687,16 +665,26 @@ pub async fn run(
                     GattConnectionEvent::Encrypted { .. } => {
                         stats.set(STAT_SECURITY, SECURITY_ENCRYPTED);
                     }
+                    #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
+                    GattConnectionEvent::ConnectionParamsUpdated { .. }
+                        if !phy_in_flight && phy_attempts < 3 =>
+                    {
+                        phy_request = Some(Instant::now());
+                    }
                     #[cfg(feature = "secure")]
                     GattConnectionEvent::PairingFailed(_) => {
                         stats.error(15);
                         stats.set(STAT_SECURITY, SECURITY_FAILED);
                     }
                     GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
+                        #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
+                        {
+                            phy_in_flight = false;
+                        }
                         phy_put(PHY_LAST_STATUS, 0);
                         phy_put(PHY_READ_TX, phy_code(tx_phy));
                         phy_put(PHY_READ_RX, phy_code(rx_phy));
-                        match connection.raw().read_phy(&stack).await {
+                        match connection.raw().read_phy(stack).await {
                             Ok((tx, rx)) => {
                                 phy_put(PHY_READ_TX, phy_code(tx));
                                 phy_put(PHY_READ_RX, phy_code(rx));
@@ -705,6 +693,13 @@ pub async fn run(
                         }
                     }
                     GattConnectionEvent::PhyUpdateFailed { status } => {
+                        #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
+                        {
+                            phy_in_flight = false;
+                            if phy_attempts < 3 {
+                                phy_request = Some(Instant::now() + Duration::from_millis(200));
+                            }
+                        }
                         phy_put(PHY_LAST_STATUS, u32::from(status.into_inner()));
                         stats.error(20);
                     }

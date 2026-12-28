@@ -578,8 +578,8 @@ impl Ch592Radio {
         }
         let tx_window = v208_tx_window_half_us(self.phy_tx, frame[1]);
         // The vendor passes the length octet plus four to BLE_SetPHYTxMode.
-        let margin = v208_tx_window_half_us(self.phy_tx, 4)
-            - v208_tx_window_half_us(self.phy_tx, 0);
+        let margin =
+            v208_tx_window_half_us(self.phy_tx, 4) - v208_tx_window_half_us(self.phy_tx, 0);
         let window = tx_window + margin;
         let ptr = frame.as_ptr() as u32;
         unsafe {

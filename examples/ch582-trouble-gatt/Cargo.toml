@@ -43,9 +43,14 @@ ch5xx-hal = { path = "../../../ch5xx-hal", features = [
     "memory-x",
     "highcode",
 ], default-features = false }
-# Keep the small single-link HCI rings, but not `hci-packet-128`: DLE needs
-# the full 255-byte HCI packet for 251-byte LL payloads.
-wchble = { path = "../..", features = ["ch583", "controller", "small-ram"] }
+# Keep the small single-link HCI rings while allowing enough room for a
+# DLE-sized 128-byte HCI fragment without allocating full-size rings.
+wchble = { path = "../..", features = [
+    "ch583",
+    "controller",
+    "small-ram",
+    "hci-packet-128",
+] }
 qingke-rt = { version = "0.8.4", features = ["highcode"] }
 panic-halt = "1.0"
 static_cell = "2.1"
@@ -79,3 +84,17 @@ embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git",
 strip = false
 lto = true
 opt-level = "s"
+
+# Pairing and P-256 have very deep call trees. Size-first optimization keeps
+# their stack frames small without slowing the RF scheduler in this crate.
+[profile.release.package.trouble-host]
+opt-level = "z"
+
+[profile.release.package.embassy-crypto-rustcrypto]
+opt-level = 3
+
+[profile.release.package.primeorder]
+opt-level = 3
+
+[profile.release.package.p256]
+opt-level = 3

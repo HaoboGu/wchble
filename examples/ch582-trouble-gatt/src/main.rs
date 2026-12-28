@@ -46,6 +46,7 @@ use {panic_halt as _, portable_atomic as _};
 #[cfg(feature = "secure")]
 mod bond;
 #[cfg(feature = "secure")]
+#[allow(dead_code)]
 mod client_att;
 mod host;
 #[cfg(feature = "privacy")]
@@ -64,6 +65,9 @@ type BondStore = ();
 
 // Software AES-128 for LL CCM: the CH582/CH583 AES block is not verified.
 type Session = link::Session<Aes128>;
+// LESC key agreement nests several P-256 frames under the connection loop,
+// so the session lives in static storage instead of the connection frame.
+static mut SESSION: core::mem::MaybeUninit<Session> = core::mem::MaybeUninit::uninit();
 
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RX: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
@@ -80,7 +84,7 @@ pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") { 360 } else { 120 }
 const RPA_TIMEOUT_SECS: u32 = if cfg!(feature = "rpa-fast") { 5 } else { 900 };
 
 const STAT_ADV_CRC_ERR: usize = 64;
-const TRACE_ROWS: usize = 32;
+const TRACE_ROWS: usize = 8;
 const TRACE_WORDS: usize = 5;
 const SEC_MAGIC: u32 = 0x5332_3538;
 
@@ -731,6 +735,18 @@ fn flush_bonds(
     record_save_time(clock, started);
 }
 
+#[inline(never)]
+fn poll_host<F: Future>(future: Pin<&mut F>) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    future.poll(&mut cx).is_ready()
+}
+
+// Keep HCI dispatch temporaries off the stack during a Host poll.
+#[inline(never)]
+fn pump_controller(soft: &mut SoftRunner) {
+    soft.pump_once();
+}
+
 fn idle<F: Future>(
     soft: &mut SoftRunner,
     mut future: Pin<&mut F>,
@@ -744,12 +760,11 @@ fn idle<F: Future>(
         if reached(before.wrapping_add(2_000), until) {
             break;
         }
-        soft.pump_once();
+        pump_controller(soft);
         if let Some(failure) = soft.last_command_failure() {
             diag_put(DIAG_HCI_FAILURE, failure);
         }
-        let mut cx = Context::from_waker(Waker::noop());
-        if future.as_mut().poll(&mut cx).is_ready() {
+        if poll_host(future.as_mut()) {
             inc(63);
         }
         let took = clock.now_us().wrapping_sub(before);
@@ -867,8 +882,44 @@ fn receive_adv<F: Future>(
     }
 }
 
+// End the LL step's stack frame before running the Host in the idle gap.
+#[inline(never)]
+unsafe fn step_connection<F: Future>(
+    session: &mut Session,
+    host: &mut RunnerHost<'_, Extra<'_, F>>,
+    radio: &mut Ch583Radio,
+    clock: &Clock,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    finish: u32,
+) -> Control {
+    unsafe { link::step_budget(session, host, radio, clock, rx, tx, finish) }
+}
+
+// Constructing Session creates a large temporary. Keep it out of the function
+// that polls the Host in the link idle gap, where that storage would otherwise
+// remain part of the active stack frame.
+#[inline(never)]
+unsafe fn init_session(
+    session: *mut Session,
+    soft: &mut SoftRunner,
+    params: ConnectParams,
+    end: u32,
+    began: u32,
+) {
+    let mut enc_rsp_random = [0u8; 12];
+    soft.fill_random(&mut enc_rsp_random);
+    session.write(Session::new(
+        params,
+        soft.ll.adv.chsel,
+        end,
+        began,
+        enc_rsp_random,
+        LOCAL_FEATURES,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
-#[link_section = ".highcode"]
 #[inline(never)]
 fn run_connection<F: Future>(
     radio: &mut Ch583Radio,
@@ -885,11 +936,13 @@ fn run_connection<F: Future>(
     led: &mut StatusLed<'_>,
 ) {
     let began = clock.now_us();
-    let chsel = soft.ll.adv.chsel;
-    let mut enc_rsp_random = [0u8; 12];
-    soft.fill_random(&mut enc_rsp_random);
-    #[cfg_attr(not(feature = "privacy"), allow(unused_mut))]
-    let mut session = Session::new(params, chsel, end, began, enc_rsp_random, LOCAL_FEATURES);
+    // SAFETY: single-threaded. Each connection overwrites the previous session
+    // before it is used, and the radio is stopped whenever this returns.
+    let session = unsafe {
+        let slot = core::ptr::addr_of_mut!(SESSION).cast::<Session>();
+        init_session(slot, soft, params, end, began);
+        &mut *slot
+    };
     #[cfg(feature = "privacy")]
     if soft.ll.adv.random_addr && wchble::ll::privacy::is_resolvable(soft.ll.adv.own_addr) {
         session.set_own_rpa(soft.ll.adv.own_addr);
@@ -925,7 +978,7 @@ fn run_connection<F: Future>(
             terminating = true;
         }
         // SAFETY: rx/tx are static cells; StopTimeout parks without reuse.
-        match unsafe { link::step_budget(&mut session, &mut host, radio, clock, rx, tx, finish) } {
+        match unsafe { step_connection(session, &mut host, radio, clock, rx, tx, finish) } {
             Control::Continue => {
                 if let Some((deadline, mut until)) = idle_until.take() {
                     if !terminating && reached(until, terminate_at) {
@@ -944,7 +997,7 @@ fn run_connection<F: Future>(
             }
             Control::Finish => {
                 // Cap reached before a terminate PDU was queued.
-                if !link::close_session(&mut host, radio, clock, &session, 0x16) {
+                if !link::close_session(&mut host, radio, clock, &*session, 0x16) {
                     inc(22);
                     put(2, 0xee);
                     fault_park(led, clock);
@@ -961,10 +1014,135 @@ fn run_connection<F: Future>(
     }
 }
 
-/// Advertising stays in RAM: a flash-resident loop missed the CONNECT_IND.
+enum AdvOutcome {
+    Continue,
+    #[cfg(feature = "privacy")]
+    EndEvent,
+    Connect(ConnectParams, u32),
+}
+
+// The advertising scheduler and Host polling can run from flash; only the
+// short receive/turnaround path in `receive_adv` stays in SRAM.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-#[link_section = ".highcode"]
+fn advertise_on_channel<F: Future>(
+    radio: &mut Ch583Radio,
+    clock: &Clock,
+    soft: &mut SoftRunner,
+    mut app: Pin<&mut F>,
+    app_stats: &host::HostStats,
+    stores: &mut Stores,
+    adv: &[u8],
+    rsp: &[u8],
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    channel: u8,
+    finish: u32,
+    led: &mut StatusLed<'_>,
+) -> AdvOutcome {
+    let own_addr = soft.ll.adv.own_addr;
+    let random_addr = soft.ll.adv.random_addr;
+    radio.set_channel(channel).unwrap();
+    inc(3);
+    // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
+    // the engine on error; the frame only has to live for the call.
+    if unsafe { radio.tx_basic(clock, adv, 10_000, None) }.is_err() {
+        inc(5);
+        stop(radio, clock, led);
+        return AdvOutcome::Continue;
+    }
+    inc(4);
+    let Some(packet) = receive_adv(
+        radio,
+        clock,
+        soft,
+        app.as_mut(),
+        app_stats,
+        stores,
+        rx,
+        channel,
+        clock.now_us().wrapping_add(600),
+        finish,
+        led,
+    ) else {
+        return AdvOutcome::Continue;
+    };
+    let pdu = &rx.0[..packet.len];
+    if soft.ll.adv.validate_scan_req(pdu, packet.crc_ok) {
+        let scanner = [pdu[2], pdu[3], pdu[4], pdu[5], pdu[6], pdu[7]];
+        if soft.scan_request_allowed(scanner, pdu[0] & 0x40 != 0) {
+            inc(10);
+            // CH583 sends this in software, so allow the backend's TX setup
+            // lead before its scheduled start.
+            let start = packet.end.wrapping_add(radio.response_lead_us());
+            // SAFETY: `rsp_buf` is static and unchanged.
+            match unsafe { radio.respond(clock, rsp, start) } {
+                Ok(Response::Completed) => inc(11),
+                Ok(Response::Unconfirmed) => inc(62),
+                Err(_) => inc(12),
+            }
+        }
+        stop(radio, clock, led);
+    } else if pdu[0] & 0x0f == 5 {
+        stop(radio, clock, led);
+        inc(13);
+        match ConnectParams::parse(pdu, packet.crc_ok, own_addr, random_addr) {
+            Ok(params) => {
+                #[cfg(feature = "privacy")]
+                {
+                    let started = clock.now_us();
+                    let accepted = soft.admit_connection(params.peer_addr, params.peer_random);
+                    privacy::note_admit(clock.now_us().wrapping_sub(started));
+                    if !accepted {
+                        return AdvOutcome::EndEvent;
+                    }
+                }
+                inc(14);
+                put(45, u32::from(params.interval));
+                put(46, u32::from(params.hop));
+                put(
+                    47,
+                    u32::from_le_bytes(params.channel_map[..4].try_into().unwrap()),
+                );
+                put(48, u32::from(params.channel_map[4]));
+                let conn = PeripheralConnection::new(params, packet.end, false);
+                put(49, conn.event_start_us());
+                put(50, u32::from(params.win_size) * 1250);
+                put(53, u32::from(conn.channel()));
+                trace_at(
+                    clock.now_us(),
+                    1,
+                    0,
+                    channel,
+                    pdu[0],
+                    pdu[1],
+                    params.access_addr,
+                    packet.end,
+                );
+                return AdvOutcome::Connect(params, packet.end);
+            }
+            Err(error) => {
+                inc(9);
+                stop(radio, clock, led);
+                trace_at(
+                    clock.now_us(),
+                    2,
+                    0,
+                    channel,
+                    pdu[0],
+                    pdu[1],
+                    error as u32,
+                    packet.end,
+                );
+            }
+        }
+    } else {
+        inc(9);
+        stop(radio, clock, led);
+    }
+    AdvOutcome::Continue
+}
+
+#[allow(clippy::too_many_arguments)]
 fn advertise<F: Future>(
     radio: &mut Ch583Radio,
     clock: &Clock,
@@ -1018,8 +1196,6 @@ fn advertise<F: Future>(
             put(2, 0xe3);
             fault_park(led, clock);
         };
-        let own_addr = soft.ll.adv.own_addr;
-        let random_addr = soft.ll.adv.random_addr;
         let channel_map = soft.ll.adv.channel_map;
         let event_start = clock.now_us();
         radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
@@ -1031,121 +1207,43 @@ fn advertise<F: Future>(
             if reached(clock.now_us(), finish) {
                 break;
             }
-            radio.set_channel(channel).unwrap();
-            inc(3);
-            // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
-            // the engine on error; the frame only has to live for the call.
-            if unsafe { radio.tx_basic(clock, &adv_buf.0[..adv_len], 10_000, None) }.is_err() {
-                inc(5);
-                stop(radio, clock, led);
-                continue;
-            }
-            inc(4);
-            let Some(packet) = receive_adv(
+            match advertise_on_channel(
                 radio,
                 clock,
                 soft,
                 app.as_mut(),
                 app_stats,
                 stores,
+                &adv_buf.0[..adv_len],
+                &rsp_buf.0[..rsp_len],
                 rx,
                 channel,
-                clock.now_us().wrapping_add(600),
                 finish,
                 led,
-            ) else {
-                continue;
-            };
-            let pdu = &rx.0[..packet.len];
-            if soft.ll.adv.validate_scan_req(pdu, packet.crc_ok) {
-                let scanner = [pdu[2], pdu[3], pdu[4], pdu[5], pdu[6], pdu[7]];
-                if soft.scan_request_allowed(scanner, pdu[0] & 0x40 != 0) {
-                    inc(10);
-                    // CH583 sends this in software, so allow the backend's TX setup
-                    // lead before its scheduled start.
-                    let start = packet.end.wrapping_add(radio.response_lead_us());
-                    // SAFETY: `rsp_buf` is static and unchanged.
-                    match unsafe { radio.respond(clock, &rsp_buf.0[..rsp_len], start) } {
-                        Ok(Response::Completed) => inc(11),
-                        Ok(Response::Unconfirmed) => inc(62),
-                        Err(_) => inc(12),
-                    }
+            ) {
+                AdvOutcome::Continue => {}
+                #[cfg(feature = "privacy")]
+                AdvOutcome::EndEvent => break,
+                AdvOutcome::Connect(params, end) => {
+                    run_connection(
+                        radio,
+                        clock,
+                        soft,
+                        app.as_mut(),
+                        app_stats,
+                        stores,
+                        rx,
+                        data_buf,
+                        params,
+                        end,
+                        finish,
+                        led,
+                    );
+                    stop(radio, clock, led);
+                    radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+                    radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
+                    break;
                 }
-                stop(radio, clock, led);
-            } else if pdu[0] & 0x0f == 5 {
-                stop(radio, clock, led);
-                inc(13);
-                match ConnectParams::parse(pdu, packet.crc_ok, own_addr, random_addr) {
-                    Ok(params) => {
-                        #[cfg(feature = "privacy")]
-                        {
-                            let started = clock.now_us();
-                            let accepted =
-                                soft.admit_connection(params.peer_addr, params.peer_random);
-                            privacy::note_admit(clock.now_us().wrapping_sub(started));
-                            if !accepted {
-                                break;
-                            }
-                        }
-                        inc(14);
-                        put(45, u32::from(params.interval));
-                        put(46, u32::from(params.hop));
-                        put(
-                            47,
-                            u32::from_le_bytes(params.channel_map[..4].try_into().unwrap()),
-                        );
-                        put(48, u32::from(params.channel_map[4]));
-                        let conn = PeripheralConnection::new(params, packet.end, false);
-                        put(49, conn.event_start_us());
-                        put(50, u32::from(params.win_size) * 1250);
-                        put(53, u32::from(conn.channel()));
-                        trace_at(
-                            clock.now_us(),
-                            1,
-                            0,
-                            channel,
-                            pdu[0],
-                            pdu[1],
-                            params.access_addr,
-                            packet.end,
-                        );
-                        run_connection(
-                            radio,
-                            clock,
-                            soft,
-                            app.as_mut(),
-                            app_stats,
-                            stores,
-                            rx,
-                            data_buf,
-                            params,
-                            packet.end,
-                            finish,
-                            led,
-                        );
-                        stop(radio, clock, led);
-                        radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
-                        radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
-                        break;
-                    }
-                    Err(error) => {
-                        inc(9);
-                        stop(radio, clock, led);
-                        trace_at(
-                            clock.now_us(),
-                            2,
-                            0,
-                            channel,
-                            pdu[0],
-                            pdu[1],
-                            error as u32,
-                            packet.end,
-                        );
-                    }
-                }
-            } else {
-                inc(9);
-                stop(radio, clock, led);
             }
         }
         rng ^= rng << 13;
@@ -1321,6 +1419,23 @@ fn load_stores(
 
 #[entry]
 fn main() -> ! {
+    // Leave a stack watermark for SWD inspection after the finite run. The
+    // linker leaves this interval unused and the loop never touches this frame.
+    unsafe {
+        core::arch::asm!(
+            "la {ptr}, _ebss",
+            "li {mark}, 0x5aa55aa5",
+            "2:",
+            "bgeu {ptr}, sp, 3f",
+            "sw {mark}, 0({ptr})",
+            "addi {ptr}, {ptr}, 4",
+            "j 2b",
+            "3:",
+            ptr = out(reg) _,
+            mark = out(reg) _,
+            options(nostack),
+        );
+    }
     let p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
     let mut led = StatusLed::new(Output::new(p.PB4, Level::High, Speed::Low));
     // HSE/PLL nominal is more accurate than the RC-referenced delay estimate.
@@ -1368,36 +1483,63 @@ fn main() -> ! {
     let privacy_irk = load_stores(&mut stores.bonds, &mut stores.att, &clock);
     #[cfg(not(feature = "secure"))]
     let privacy_irk = None;
-    let app_stats = host::HostStats::new();
-    let peripheral_address = host::RANDOM_ADDRESS;
-    set_peripheral_address(&peripheral_address);
-    let mut app = core::pin::pin!(host::run(
+    let stack = host::init(
         controller,
-        &app_stats,
-        peripheral_address,
+        host::RANDOM_ADDRESS,
         privacy_irk,
         RPA_TIMEOUT_SECS,
-    ));
+    );
+    set_peripheral_address(&host::RANDOM_ADDRESS);
+    run_radio(
+        &mut radio,
+        &clock,
+        &mut led,
+        &mut stores,
+        soft,
+        &stack,
+        adv_buf,
+        rsp_buf,
+        rx,
+        data_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_radio(
+    radio: &mut Ch583Radio,
+    clock: &Clock,
+    led: &mut StatusLed<'_>,
+    stores: &mut Stores,
+    soft: &mut SoftRunner,
+    stack: &host::HostStack,
+    adv_buf: &mut DmaBuf<64>,
+    rsp_buf: &mut DmaBuf<64>,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    data_buf: &mut DmaBuf<MAX_PDU>,
+) -> ! {
+    let app_stats = host::HostStats::new();
+    let mut app = core::pin::pin!(host::run(stack, &app_stats));
     let budget = *core::hint::black_box(&RUN_SECONDS) * 1_000_000;
     let started = clock.now_us();
     let finish = started.wrapping_add(budget);
     put(2, 2);
     advertise(
-        &mut radio,
-        &clock,
+        radio,
+        clock,
         soft,
         app.as_mut(),
         &app_stats,
-        &mut stores,
+        stores,
         adv_buf,
         rsp_buf,
         rx,
         data_buf,
         finish,
-        &mut led,
+        led,
     );
-    stop(&mut radio, &clock, &mut led);
-    flush_bonds(&mut stores.bonds, &mut stores.att, &clock, None);
+    stop(radio, clock, led);
+    flush_bonds(&mut stores.bonds, &mut stores.att, clock, None);
     host_snapshot(&app_stats);
     #[cfg(feature = "privacy")]
     privacy::publish(soft);

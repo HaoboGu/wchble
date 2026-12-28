@@ -48,7 +48,7 @@ Place `ch5xx-hal`, `ch5xx-data`, and `trouble` (revision
 ```sh
 cd examples/ch582-trouble-gatt
 cargo build --locked --release
-ELF=target/riscv32imc-unknown-none-elf/release/ch582-trouble-gatt
+ELF=target/riscv32imac-unknown-none-elf/release/ch582-trouble-gatt
 wlink --chip CH582 flash "$ELF"
 wlink reset --chip CH582
 ```
