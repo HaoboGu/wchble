@@ -55,13 +55,20 @@ that probe now maps to CH585.
   Central: LE 2M connection (`code`), DLE, security/privacy, central role;
   dual role is not enabled. See `examples/ch592-trouble-adv/README.md` and
   `examples/ch592-ext-scan/README.md`.
-- **CH582M / CH583 status (2026-12-27).** The
-  [CH582M P2 GATT fixture](examples/ch582-peripheral/README.md) passed
-  discovery, read/write, notification, reconnect, and the sustained
-  connection test with Linux BlueZ (PR #68). nRF Sniffer confirmed normal
-  disconnect ACK timing on CH582M. Intermittent disconnect timeouts remain
-  under investigation; a second peer type and a ≥30-minute long run are not
-  recorded. CH583M board validation remains open.
+- **CH582M / CH583 status (2026-12-30).**
+  - **Stage 0/1 (PR #68, PR #74):** `examples/ch582-peripheral` and
+    `examples/ch582-trouble-gatt` passed BlueZ GATT discovery, read/write,
+    notification, reconnect, LE 2M PHY, LESC Just Works bonding in DataFlash
+    (`p256-min` + hardware AES), RPA/FAL privacy, 251-byte DLE, and CSA #2.
+  - **Stage 2 (PR #75):** `examples/ch582-dtm` (1M/2M),
+    `examples/ch582-ext-adv`, and `examples/ch582-ext-scan` (`sync`) are
+    dual-board verified on CH582 (1M and 2M secondary + periodic sync).
+  - **Stage 3A (PR #76):** `examples/ch582-central` is dual-board verified
+    against `ch582-trouble-gatt` (3/3 GATT read/write cycles, `TX_LATE=0`,
+    `SUPV=0`, `BACKPRESSURE=0`).
+  - **CH583M:** Shares the `ch583` backend and identical `LIBCH58xBLE.a`;
+    separate CH583M board validation is deferred. Remaining CH582M gates are
+    below.
 - **Done (bring-up):** CH573 RF smoke + FamilyCaps; ADV_NONCONN_IND on
   37/38/39 with nRF sniffer and macOS; CH585 P2/P3/P4 and roadmap C1 central
   board-verified; CH585 Phase 1 controller/HOGP code in PR #35 (gates still
@@ -176,15 +183,19 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   and failed stops remain unverified on
   `examples/ch592-trouble-adv` (LE 1M GATT board-verified in PR #67).
 
-### CH582M / CH583M
+### CH582M (CH583M deferred)
 
-- [ ] **CH582M intermittent disconnect timeouts; second peer type; CH583M
-  board run.** Trouble GATT discovery/read/write/notify/reconnect passed
-  with Linux BlueZ only (PR #68); longest hold 275.6 s. Root cause of
-  intermittent disconnect timeouts is unknown. Need a second peer type
-  (not only BlueZ) and a recorded long run. CH583M has no board run
-  (shares `ch583` backend). See
-  [examples/ch582-peripheral/README.md](examples/ch582-peripheral/README.md).
+- [ ] **CH582M `TX_LATE = 0` / air T_IFS calibration, intermittent disconnect
+  timeouts, second peer type, and ≥30-minute long run.** `ch582-trouble-gatt`
+  currently shows `TX_LATE > 0` and `DUP`/`RETX` under BlueZ due to Flash
+  fetch latency in `connection_event()` combined with the 14,500 B `ram-mem.x`
+  stack-gap floor. Need nRF Sniffer 1M/2M T_IFS calibration, a second peer
+  type (Mac/Android), and a ≥30-minute long run. (Separate CH583M board
+  validation is deferred; it shares the `ch583` backend.)
+- [ ] **CH582M Stage 3B (HID/HOGP and 1P+1C dual-role evaluation).** Single-link
+  Central GATT (`examples/ch582-central`, PR #76) is board-verified; Peripheral
+  HID and 1P+1C dual-role (requires decoupling `MAX_LINKS = 2` from
+  `small-ram` on 32 KiB SRAM) remain open.
 
 ### CH573 (paused)
 
