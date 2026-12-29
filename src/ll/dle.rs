@@ -424,16 +424,20 @@ mod tests {
             max_tx_octets: 251,
             max_tx_time: 2120,
         });
+        let expected_rx = crate::hci::transport::HCI_PACKET_CAPACITY
+            .saturating_sub(4)
+            .min(LL_MAX_PLAINTEXT as usize) as u16;
         assert!(dle.negotiated());
-        // The local advertisement is a payload count: 251 on air minus MIC.
-        assert_eq!(rsp.max_rx_octets, 247);
+        // The local advertisement is a payload count: 251 on air minus MIC,
+        // further capped by HCI packet capacity.
+        assert_eq!(rsp.max_rx_octets, expected_rx);
         assert_eq!(rsp.max_tx_octets, 247);
         assert_eq!(dle.tx_payload(), 247);
-        assert_eq!(dle.rx_payload(), 247);
+        assert_eq!(dle.rx_payload(), expected_rx);
         assert_eq!(dle.tx_octets(false), 247);
         assert_eq!(dle.tx_octets(true), 251);
-        assert_eq!(dle.rx_octets(false), 247);
-        assert_eq!(dle.rx_octets(true), 251);
+        assert_eq!(dle.rx_octets(false), expected_rx);
+        assert_eq!(dle.rx_octets(true), expected_rx + 4);
         assert_eq!(dle.tx_plaintext(), 247);
     }
 
@@ -465,12 +469,17 @@ mod tests {
             max_tx_octets: 128,
             max_tx_time: 1120,
         });
-        assert_eq!(dle.rx_payload(), 128);
+        let expected_rx = crate::hci::transport::HCI_PACKET_CAPACITY
+            .saturating_sub(4)
+            .min(LL_MAX_PLAINTEXT as usize) as u16;
+        let effective_rx = 128u16.min(expected_rx);
+        assert_eq!(dle.rx_payload(), effective_rx);
         // The peer grants 128 octets but only 1120 us, which admits 130 octets
         // on air (80 + 130 * 8); the MIC comes out of that, so 126 payload
-        // plus MIC. The octet field alone would have allowed 132.
-        assert_eq!(dle.rx_octets(true), 130);
-        assert_eq!(dle.rx_octets(false), 128);
+        // plus MIC. The octet field alone would have allowed 132, and local
+        // HCI capacity may cap it further.
+        assert_eq!(dle.rx_octets(true), (effective_rx + 4).min(130));
+        assert_eq!(dle.rx_octets(false), effective_rx);
         assert_eq!(dle.tx_octets(true), 251);
     }
 
@@ -495,7 +504,10 @@ mod tests {
         assert_eq!(dle.rx_octets(false), 100);
         assert_eq!(dle.tx_time_us(), 328);
         assert_eq!(dle.rx_time_us(), 1120);
-        assert_eq!(dle.local_params().max_rx_octets, 247);
+        let expected_rx = crate::hci::transport::HCI_PACKET_CAPACITY
+            .saturating_sub(4)
+            .min(LL_MAX_PLAINTEXT as usize) as u16;
+        assert_eq!(dle.local_params().max_rx_octets, expected_rx);
         assert_eq!(dle.local_params().max_tx_octets, 27);
     }
 
