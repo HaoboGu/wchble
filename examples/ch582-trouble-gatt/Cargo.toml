@@ -1,0 +1,95 @@
+[workspace]
+
+[package]
+name = "ch582-trouble-gatt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+# The default image is the full Stage 1 secure peripheral. Build with
+# `--no-default-features` for the unencrypted LE 2M / DLE / CSA #2 image.
+default = ["privacy"]
+# 360 s finite run instead of 120 s.
+long-run = []
+# LE Secure Connections Just Works through Trouble's security feature.
+# p256-min supplies P-256 ECDH, the CH582 hardware AES block (with a software
+# fallback) supplies AES-128 ECB/CMAC, and the RNG driver is provided by this
+# example and seeded from measured ADC noise.
+secure = [
+    "trouble-host/security",
+    "dep:embassy-crypto",
+    "dep:p256-min",
+]
+# Acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
+# and never part of a product image: it lets any peer in range erase bonds.
+accept-control = ["secure"]
+# Acceptance: `FALT` truncates the next save so the dual-copy fallback can
+# be tested on hardware.
+bond-fault = ["accept-control", "wchble/storage-fault"]
+# RPA privacy. Implies secure: the controller generates and rotates a
+# resolvable private address and resolves peer identities.
+privacy = ["secure"]
+# Acceptance only: 5 s RPA timeout so rotation is observable inside one run.
+rpa-fast = ["privacy"]
+# Filter Accept List connection filtering once a bond exists.
+fal-filter = ["privacy"]
+# Peer-initiated PHY update: the Host does not request LE 2M itself.
+phy-peer = []
+
+[dependencies]
+ch5xx-hal = { path = "../../../ch5xx-hal", features = [
+    "ch582",
+    "rt",
+    "memory-x",
+    "highcode",
+], default-features = false }
+# Keep the small single-link HCI rings. CH582 uses the default 255-byte HCI
+# packet capacity so full 251-byte encrypted DLE PDUs reach the Host.
+wchble = { path = "../..", features = [
+    "ch583",
+    "controller",
+    "small-ram",
+] }
+panic-halt = "1.0"
+static_cell = "2.1"
+portable-atomic = { version = "1.11", features = ["critical-section"] }
+# Local Trouble checkout: 3aa6fd27b89cd5fc35f5c9b4f0c7f66795a14f70 (bt-hci 0.11).
+# 128 is the smallest pool with room for SMP's 65-byte P-256 public key.
+trouble-host = { path = "../../../trouble/host", default-features = false, features = [
+    "peripheral",
+    "gatt",
+    "att-queued-writes",
+    "default-packet-pool",
+    "default-packet-pool-mtu-128",
+    "default-packet-pool-size-8",
+] }
+embassy-sync = { version = "0.8", default-features = false }
+embassy-futures = "0.1"
+embassy-time = { version = "0.5", default-features = false, features = [
+    "tick-hz-1_000_000",
+] }
+embassy-time-driver = "0.2"
+critical-section = "1.2"
+heapless = "0.9"
+# Same pinned Embassy revision as the local Trouble checkout (bt-hci 0.11).
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+# P-256 ECDH uses the low-stack p256-min ladder backend. AES-128 ECB/CMAC is
+# supplied by the example's CH583 hardware adapter (src/aes_crypto.rs).
+p256-min = { path = "../../crates/p256-min", features = ["embassy-crypto"], optional = true }
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+qingke-rt = { version = "0.8.4", features = ["highcode"] }
+
+[profile.release]
+strip = false
+lto = "thin"
+opt-level = "s"
+
+# Pairing and P-256 have very deep call trees. Size-first optimization keeps
+# their stack frames small without slowing the RF scheduler in this crate.
+[profile.release.package.trouble-host]
+opt-level = "z"
+
+[profile.release.package.p256-min]
+opt-level = 3

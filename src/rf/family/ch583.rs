@@ -1,4 +1,4 @@
-//! CH582/CH583 BLE RF backend. Legacy 1M was tested on CH582M.
+//! CH582/CH583 BLE RF backend (LE 1M and LE 2M PHY) and DataFlash driver.
 //! Poll-driven: service completions with [`Ch583Radio::poll`].
 //!
 //! The active MMIO path uses the public ch32fun iSLER CH582/CH583 sequence.
@@ -26,7 +26,7 @@ use critical_section::Mutex;
 use crate::rf::analog::{self, AnalogInit, CAL_TIMEOUT_US};
 use crate::rf::family::tables::{BbDevInit, Certainty, LleDevInit, RegInit, RfendInit};
 use crate::rf::isr::IsrState;
-use crate::rf::regs::{self, autocfg, bb, lle, rssi};
+use crate::rf::regs::{self, autocfg, bb, lle, rfctrl, rssi};
 use crate::rf::txrx::{tx_frame_valid, HalfUs, RX_DMA_MIN};
 use crate::rf::{Channel, LinkRadio, PhyMode, Radio, Response, RfCallback, RfEvent, RxState};
 use crate::time::InstantUs;
@@ -313,11 +313,15 @@ const RX_CRC_ERROR: u8 = 1 << 4;
 const RX_FOOTER: usize = 4;
 const BB_RX_CAPTURE: u32 = 1 << 6;
 const BB_RX_CLEAR_MASK: u32 = (1 << 5) | BB_RX_CAPTURE;
+// 2,110 µs covers a max 257-byte LE 1M packet (~2,120 µs including preamble/AA)
+// and any LE 2M packet (~1,060 µs). Safe default for both 1M and 2M.
 const RX_CAPTURE_RELOAD_HALF_US: u32 = 4_220;
+const RFCTRL_MODE_MASK: u32 =
+    rfctrl::CODING_MASK | rfctrl::PHY_MASK | rfctrl::WHITEN_OFF | rfctrl::CH_MASK;
 
 static RADIO_TAKEN: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
 
-/// Polling RF backend for the CH582/CH583 1M PHY.
+/// Polling RF backend for the CH582/CH583 LE 1M and LE 2M PHYs.
 pub struct Ch583Radio {
     scratch: &'static mut [u8],
     // The caller keeps this live through completion or cancellation. RXBUFPTR
@@ -366,22 +370,41 @@ impl Ch583Radio {
         if !self.initialized {
             return Err(Error::InvalidState);
         }
-        if phy != PhyMode::Rate1m || self.whiten_disabled || self.encrypt {
+        if !matches!(phy, PhyMode::Rate1m | PhyMode::Rate2m) || self.whiten_disabled || self.encrypt
+        {
             return Err(Error::Unsupported);
         }
         Ok(())
     }
 
-    unsafe fn configure_1m(&self) {
+    /// Encode `BB+0` bits 13:12 for LE 1M or LE 2M.
+    ///
+    /// LE Coded is rejected by [`Self::check_mode`]; any stray value falls back
+    /// to 1M instead of programming coded registers.
+    const fn phy_bits(phy: PhyMode) -> u32 {
+        match phy {
+            PhyMode::Rate2m => rfctrl::PHY_2M,
+            PhyMode::Rate1m | PhyMode::RateCodedS2 | PhyMode::RateCodedS8 => rfctrl::PHY_1M,
+        }
+    }
+
+    /// Value written into `BB+0` under [`RFCTRL_MODE_MASK`] (`0xf07f`).
+    const fn rfctrl_value(phy: PhyMode, channel: Channel) -> u32 {
+        Self::phy_bits(phy) | (channel as u32 & rfctrl::CH_MASK)
+    }
+
+    unsafe fn configure_phy(&self, phy: PhyMode) {
         rf_w(RF11, rf_r(RF11) & !2);
         regs::rmw(
             BB_BASE,
             bb::RFCTRL,
-            0xf07f,
-            0x1000 | u32::from(self.channel),
+            RFCTRL_MODE_MASK,
+            Self::rfctrl_value(phy, self.channel),
         );
         regs::write(BB_BASE, bb::ACCESSADDR, self.access);
         regs::write(BB_BASE, bb::CRCINIT, self.crc_init);
+        // 1M and 2M share the same demodulator register group on CH582/CH583
+        // (matches ch32fun iSLER and CH32V208's 1M/2M table).
         regs::write(BB_BASE, bb::RXCFG10, 0x0037_22d0);
         regs::write(BB_BASE, bb::RXCFG14, 0x0810_1901);
         regs::write(BB_BASE, bb::RXCFG18, 0x0003_1624);
@@ -589,7 +612,7 @@ impl Radio for Ch583Radio {
         }
 
         self.scratch[..frame.len()].copy_from_slice(frame);
-        self.configure_1m();
+        self.configure_phy(self.phy_tx);
         regs::write(LLE_BASE, lle::IRQSTAT, lle583_irq::TRANSFER);
         regs::write(LLE_BASE, lle::TXBUFPTR, self.scratch.as_mut_ptr() as u32);
         set_mode(DEVMODE_TX);
@@ -652,7 +675,7 @@ impl Radio for Ch583Radio {
         }
         self.rx_destination = Some(rxbuf.as_mut_ptr());
         self.isr.rx_crc_ok = false;
-        self.configure_1m();
+        self.configure_phy(self.phy_rx);
         regs::write(LLE_BASE, lle::IRQSTAT, lle583_irq::TRANSFER);
         regs::write(LLE_BASE, lle::RXBUFPTR, self.scratch.as_mut_ptr() as u32);
         regs::write(LLE_BASE, lle583::TMR2, window_half_us);
@@ -673,9 +696,17 @@ impl Radio for Ch583Radio {
 
 impl LinkRadio for Ch583Radio {
     fn response_lead_us(&self) -> u32 {
-        // On CH582M, a 120 µs command delay measured 156 µs from the end
+        // On CH582M at 1M, a 120 µs command delay measured 156 µs from the end
         // of SCAN_REQ to the start of SCAN_RSP. Allow for RX/TX latency.
+        // Kept as the safe default for 2M; tune on hardware if sniffer T_IFS
+        // shows a different 2M turnaround offset.
         114
+    }
+
+    fn rx_done_lag_us(&self, _air_len: u8) -> u32 {
+        // Safe default for 1M and 2M; tune on hardware if 2M empty-PDU lag
+        // (e.g. CH32V208's 5 µs offset) is observed on the sniffer.
+        0
     }
 
     fn clear_rx_status(&mut self) {
@@ -723,5 +754,589 @@ impl LinkRadio for Ch583Radio {
     ) -> Result<Response> {
         // CH583's basic TX path requires a nonzero completion timeout.
         unsafe { self.tx_basic(clock, frame, 10_000, Some(start)) }.map(|()| Response::Completed)
+    }
+}
+
+/// AES-128 block engine for CH582/CH583.
+///
+/// The register block at [`AES_BASE`] is shared with the RF IP and is only
+/// usable after [`Ch583Radio::init`]. The key and encrypt mode stay loaded;
+/// callers that share the block with RF traffic must call [`AesEngine::reload`]
+/// before each operation.
+#[cfg(feature = "controller")]
+pub use aes_block::Ch583Aes;
+
+#[cfg(feature = "controller")]
+mod aes_block {
+    use super::AES_BASE;
+    use crate::crypto::{AesEngine, AesEngineError};
+    use crate::rf::regs;
+
+    const CFG: usize = 0x00;
+    const DATA: usize = 0x18;
+    const KEY: usize = 0x28;
+    const RESET: u32 = 0x100;
+    const MODE_ENCRYPT: u32 = 0;
+    const START: u32 = 0x1;
+    const TIMEOUT_SPINS: u32 = 200_000;
+
+    #[derive(Debug)]
+    pub struct Ch583Aes {
+        key: [u8; 16],
+    }
+
+    impl Ch583Aes {
+        /// Load a session key. Call [`Ch583Radio::init`] first.
+        pub fn new(key: &[u8; 16]) -> Self {
+            let mut engine = Self { key: *key };
+            engine.load();
+            engine
+        }
+
+        /// Rewrite the key/mode registers after RF use has displaced them.
+        #[cfg_attr(
+            all(target_arch = "riscv32", not(feature = "small-ram")),
+            link_section = ".highcode"
+        )]
+        fn load(&mut self) {
+            unsafe {
+                regs::write(AES_BASE, CFG, RESET);
+                regs::write(AES_BASE, CFG, MODE_ENCRYPT);
+                for i in 0..4 {
+                    regs::write(AES_BASE, KEY + 4 * i, le_word(&self.key[4 * i..]));
+                }
+            }
+        }
+    }
+
+    fn le_word(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    #[cfg(feature = "controller")]
+    impl crate::hci::link::AesFromKey for Ch583Aes {
+        fn from_key(key: &[u8; 16]) -> Self {
+            Self::new(key)
+        }
+    }
+
+    impl AesEngine for Ch583Aes {
+        fn reload(&mut self) {
+            self.load();
+        }
+
+        #[cfg_attr(
+            all(target_arch = "riscv32", not(feature = "small-ram")),
+            link_section = ".highcode"
+        )]
+        fn encrypt_block(&mut self, block: &mut [u8; 16]) -> Result<(), AesEngineError> {
+            unsafe {
+                for i in 0..4 {
+                    regs::write(AES_BASE, DATA + 4 * i, le_word(&block[4 * i..]));
+                }
+                regs::write(AES_BASE, CFG, regs::read(AES_BASE, CFG) | START);
+                let mut spins = 0u32;
+                while regs::read(AES_BASE, CFG) & START != 0 {
+                    spins += 1;
+                    if spins > TIMEOUT_SPINS {
+                        return Err(AesEngineError::Timeout);
+                    }
+                    core::hint::spin_loop();
+                }
+                for i in 0..4 {
+                    let word = regs::read(AES_BASE, DATA + 4 * i);
+                    block[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// DataFlash (EEPROM) backend for the CH582/CH583 serial flash engine.
+///
+/// The 32 KiB region at [`DATAFLASH_START`] (`0x0007_0000..0x0007_8000`) is
+/// separate from the 448 KiB code flash and survives image downloads, making it
+/// suitable for bond storage. Like CH585, every access runs through the serial
+/// flash command engine (`0x4000_1804`/`0x4000_1806`, safe-access
+/// `0x4000_1040`/`0x4000_1044`, commands `0x81` 256-byte erase, `0x02`
+/// byte program, `0x0B` read). Unlike CH585, ISP583 addresses DataFlash with
+/// the engine's `0x0008_0000` frame bit set (`0x000F_0000 + offset`).
+///
+/// The safe-access window is only a few system clocks wide and flash fetches
+/// fault while the engine is busy, so the whole unlock -> command -> lock
+/// sequence runs from `.highcode` RAM with interrupts masked.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Ch583DataFlash;
+
+/// First DataFlash byte in the CPU address space.
+pub const DATAFLASH_START: u32 = 0x0007_0000;
+/// One past the last DataFlash byte in the CPU address space.
+pub const DATAFLASH_END: u32 = 0x0007_8000;
+/// ISP583 engine frame bit for DataFlash commands.
+pub const DATAFLASH_FRAME_OFFSET: u32 = 0x0008_0000;
+
+mod dataflash {
+    use super::{DATAFLASH_END, DATAFLASH_FRAME_OFFSET, DATAFLASH_START};
+
+    pub(super) const PAGE_SIZE: usize = 256;
+    const FLASH_DATA: usize = 0x4000_1804;
+    const FLASH_CTRL: usize = 0x4000_1806;
+    const SAFE_ACCESS_SIG: usize = 0x4000_1040;
+    const GLOB_ROM_CFG: usize = 0x4000_1044;
+    /// `0x81` erases one 256-byte DataFlash page, `0x02` programs byte-wise,
+    /// and `0x0B` reads through the engine.
+    pub(super) const CMD_ERASE_SECTOR: u8 = 0x81;
+    pub(super) const CMD_PROGRAM: u8 = 0x02;
+    pub(super) const CMD_READ: u8 = 0x0B;
+    const STATUS_DONE: u8 = 0x00;
+    const STATUS_REJECTED: u8 = 0x02;
+    const COMMAND_ATTEMPTS: u32 = 4;
+    const SETTLE_SPINS: u32 = 0x2000;
+    const WAIT_SPINS: u32 = 0x80000;
+    /// Interrupt-enable bit in `mstatus`.
+    #[cfg(target_arch = "riscv32")]
+    const MSTATUS_MIE: usize = 1 << 3;
+
+    #[inline(always)]
+    pub(super) const fn engine_addr(offset: u32) -> u32 {
+        (DATAFLASH_START + offset) | DATAFLASH_FRAME_OFFSET
+    }
+
+    #[inline(always)]
+    pub(super) const fn in_range(offset: u32, len: usize) -> bool {
+        let size = DATAFLASH_END - DATAFLASH_START;
+        offset <= size && len <= (size - offset) as usize
+    }
+
+    #[inline(always)]
+    unsafe fn r8(addr: usize) -> u8 {
+        unsafe { core::ptr::read_volatile(addr as *const u8) }
+    }
+
+    #[inline(always)]
+    unsafe fn w8(addr: usize, value: u8) {
+        unsafe { core::ptr::write_volatile(addr as *mut u8, value) }
+    }
+
+    #[inline(always)]
+    unsafe fn beg(command: u8) {
+        unsafe {
+            w8(FLASH_CTRL, 0);
+            w8(FLASH_CTRL, 5);
+            #[cfg(target_arch = "riscv32")]
+            core::arch::asm!("nop; nop");
+            w8(FLASH_DATA, command);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn wait_ready() -> Result<(), crate::storage::FlashError> {
+        let mut spins = WAIT_SPINS;
+        while (unsafe { r8(FLASH_CTRL) } as i8) < 0 {
+            spins -= 1;
+            if spins == 0 {
+                return Err(crate::storage::FlashError::Timeout);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn end() -> Result<(), crate::storage::FlashError> {
+        let ready = unsafe { wait_ready() };
+        unsafe { w8(FLASH_CTRL, 0) };
+        ready
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn read_byte() -> Result<u8, crate::storage::FlashError> {
+        unsafe { wait_ready()? };
+        Ok(unsafe { r8(FLASH_DATA) })
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn out(value: u8) -> Result<(), crate::storage::FlashError> {
+        unsafe { wait_ready()? };
+        unsafe { w8(FLASH_DATA, value) };
+        Ok(())
+    }
+
+    /// Start a non-read command at engine address `addr`.
+    #[inline(always)]
+    pub(super) unsafe fn addr(command: u8, addr: u32) -> Result<(), crate::storage::FlashError> {
+        unsafe {
+            beg(6);
+            end()?;
+            beg(command);
+            out((addr >> 16) as u8)?;
+            out((addr >> 8) as u8)?;
+            out(addr as u8)?;
+        }
+        Ok(())
+    }
+
+    /// Start a read command; the engine expects the five-byte frame.
+    #[inline(always)]
+    pub(super) unsafe fn read_addr(
+        command: u8,
+        addr: u32,
+    ) -> Result<(), crate::storage::FlashError> {
+        unsafe {
+            beg(command);
+            out((addr >> 16) as u8)?;
+            out((addr >> 8) as u8)?;
+            out(addr as u8)?;
+            out(0)?;
+            out(0)?;
+        }
+        Ok(())
+    }
+
+    /// Poll command 5 until completion (`Ok(true)`), rejection (`Ok(false)`),
+    /// or timeout.
+    #[inline(always)]
+    unsafe fn poll_status() -> Result<bool, crate::storage::FlashError> {
+        unsafe {
+            let mut spins = WAIT_SPINS;
+            loop {
+                end()?;
+                beg(5);
+                let _ = read_byte()?;
+                let status = read_byte()?;
+                end()?;
+                if status == STATUS_DONE {
+                    return Ok(true);
+                }
+                if status == STATUS_REJECTED {
+                    return Ok(false);
+                }
+                spins -= 1;
+                if spins == 0 {
+                    return Err(crate::storage::FlashError::Timeout);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn settle() {
+        for _ in 0..SETTLE_SPINS {
+            unsafe { core::hint::black_box(r8(FLASH_CTRL)) };
+        }
+    }
+
+    /// Issue a command closure and retry on transient `0x02` rejection.
+    #[inline(always)]
+    pub(super) unsafe fn run_checked(
+        mut issue: impl FnMut() -> Result<(), crate::storage::FlashError>,
+    ) -> core::result::Result<(), crate::storage::FlashError> {
+        let mut attempt = 1;
+        loop {
+            issue()?;
+            match unsafe { poll_status() } {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    if attempt == COMMAND_ATTEMPTS {
+                        return Err(crate::storage::FlashError::Busy);
+                    }
+                    attempt += 1;
+                    unsafe { settle() };
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg(target_arch = "riscv32")]
+    #[inline(always)]
+    unsafe fn disable_interrupts() -> usize {
+        let mstatus: usize;
+        unsafe {
+            core::arch::asm!("csrrci {}, mstatus, 8", out(reg) mstatus);
+        }
+        mstatus & MSTATUS_MIE
+    }
+
+    #[cfg(not(target_arch = "riscv32"))]
+    #[inline(always)]
+    unsafe fn disable_interrupts() -> usize {
+        0
+    }
+
+    #[cfg(target_arch = "riscv32")]
+    #[inline(always)]
+    unsafe fn restore_interrupts(saved: usize) {
+        if saved != 0 {
+            unsafe {
+                core::arch::asm!("csrs mstatus, {}", in(reg) saved);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "riscv32"))]
+    #[inline(always)]
+    unsafe fn restore_interrupts(_saved: usize) {}
+
+    #[inline(always)]
+    unsafe fn unlock_and_reset() -> Result<(), crate::storage::FlashError> {
+        unsafe {
+            w8(SAFE_ACCESS_SIG, 0x57);
+            w8(SAFE_ACCESS_SIG, 0xA8);
+            w8(GLOB_ROM_CFG, r8(GLOB_ROM_CFG) | 0xE0);
+            w8(SAFE_ACCESS_SIG, 0x00);
+            w8(FLASH_CTRL, 0x04);
+            beg(0xFF);
+            end()
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn lock() {
+        unsafe {
+            w8(SAFE_ACCESS_SIG, 0x57);
+            w8(SAFE_ACCESS_SIG, 0xA8);
+            w8(GLOB_ROM_CFG, r8(GLOB_ROM_CFG) & 0x10);
+            w8(SAFE_ACCESS_SIG, 0x00);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn unlocked<T>(
+        body: impl FnOnce() -> Result<T, crate::storage::FlashError>,
+    ) -> Result<T, crate::storage::FlashError> {
+        unsafe {
+            let saved = disable_interrupts();
+            if let Err(error) = unlock_and_reset() {
+                lock();
+                restore_interrupts(saved);
+                return Err(error);
+            }
+            let result = body();
+            lock();
+            restore_interrupts(saved);
+            result
+        }
+    }
+}
+
+impl Ch583DataFlash {
+    /// Offset of the two bond slots: the last two DataFlash pages, away from
+    /// the vendor bond block at offset `0x7000`.
+    pub const BOND_SLOTS: [u32; 2] = [0x7E00, 0x7F00];
+
+    /// Offset of the two client-ATT slots: two pages directly below
+    /// [`Self::BOND_SLOTS`].
+    pub const CLIENT_ATT_SLOTS: [u32; 2] = [0x7C00, 0x7D00];
+}
+
+impl crate::storage::FlashRegion for Ch583DataFlash {
+    fn page_size(&self) -> usize {
+        dataflash::PAGE_SIZE
+    }
+
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
+    fn read(
+        &mut self,
+        offset: u32,
+        out: &mut [u8],
+    ) -> core::result::Result<(), crate::storage::FlashError> {
+        if !dataflash::in_range(offset, out.len()) {
+            return Err(crate::storage::FlashError::OutOfRange);
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            dataflash::unlocked(|| {
+                let mut read = 0usize;
+                while read < out.len() {
+                    let at = dataflash::engine_addr(offset + read as u32);
+                    let to_boundary =
+                        dataflash::PAGE_SIZE - (at as usize & (dataflash::PAGE_SIZE - 1));
+                    let chunk = core::cmp::min(out.len() - read, to_boundary);
+                    dataflash::read_addr(dataflash::CMD_READ, at)?;
+                    for byte in &mut out[read..read + chunk] {
+                        *byte = dataflash::read_byte()?;
+                    }
+                    dataflash::end()?;
+                    read += chunk;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
+    fn erase(&mut self, offset: u32) -> core::result::Result<(), crate::storage::FlashError> {
+        let aligned = offset & !(dataflash::PAGE_SIZE as u32 - 1);
+        if !dataflash::in_range(aligned, dataflash::PAGE_SIZE) {
+            return Err(crate::storage::FlashError::OutOfRange);
+        }
+        let target = dataflash::engine_addr(aligned);
+        unsafe {
+            dataflash::unlocked(|| {
+                dataflash::run_checked(|| dataflash::addr(dataflash::CMD_ERASE_SECTOR, target))
+            })
+        }
+    }
+
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
+    #[inline(never)]
+    fn program(
+        &mut self,
+        offset: u32,
+        data: &[u8],
+    ) -> core::result::Result<(), crate::storage::FlashError> {
+        if !dataflash::in_range(offset, data.len()) {
+            return Err(crate::storage::FlashError::OutOfRange);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            dataflash::unlocked(|| {
+                let mut written = 0usize;
+                while written < data.len() {
+                    let at = dataflash::engine_addr(offset + written as u32);
+                    let to_boundary =
+                        dataflash::PAGE_SIZE - (at as usize & (dataflash::PAGE_SIZE - 1));
+                    let chunk = core::cmp::min(data.len() - written, to_boundary);
+                    let slice = &data[written..written + chunk];
+                    dataflash::run_checked(|| {
+                        dataflash::addr(dataflash::CMD_PROGRAM, at)?;
+                        for &byte in slice {
+                            dataflash::out(byte)?;
+                        }
+                        Ok(())
+                    })?;
+                    written += chunk;
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use std::{boxed::Box, vec};
+
+    use super::*;
+    use crate::storage::FlashRegion;
+
+    fn test_radio(initialized: bool) -> Ch583Radio {
+        let scratch = Box::leak(vec![0u8; RX_DMA_MIN].into_boxed_slice());
+        Ch583Radio {
+            scratch,
+            rx_destination: None,
+            isr: IsrState::default(),
+            channel: 37,
+            access: 0x8e89_bed6,
+            crc_init: 0x55_5555,
+            phy_tx: PhyMode::Rate1m,
+            phy_rx: PhyMode::Rate1m,
+            whiten_disabled: false,
+            encrypt: false,
+            initialized,
+        }
+    }
+
+    #[test]
+    fn check_mode_accepts_1m_and_2m_and_rejects_coded_or_unsupported() {
+        let uninit = test_radio(false);
+        assert_eq!(uninit.check_mode(PhyMode::Rate1m), Err(Error::InvalidState));
+        assert_eq!(uninit.check_mode(PhyMode::Rate2m), Err(Error::InvalidState));
+
+        let mut radio = test_radio(true);
+        assert_eq!(radio.check_mode(PhyMode::Rate1m), Ok(()));
+        assert_eq!(radio.check_mode(PhyMode::Rate2m), Ok(()));
+        assert_eq!(
+            radio.check_mode(PhyMode::RateCodedS2),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            radio.check_mode(PhyMode::RateCodedS8),
+            Err(Error::Unsupported)
+        );
+
+        radio.set_whiten_disabled(true);
+        assert_eq!(radio.check_mode(PhyMode::Rate1m), Err(Error::Unsupported));
+        assert_eq!(radio.check_mode(PhyMode::Rate2m), Err(Error::Unsupported));
+        radio.set_whiten_disabled(false);
+
+        radio.set_encrypt(true);
+        assert_eq!(radio.check_mode(PhyMode::Rate1m), Err(Error::Unsupported));
+        assert_eq!(radio.check_mode(PhyMode::Rate2m), Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn rfctrl_encoding_matches_1m_and_2m_phy_bits() {
+        assert_eq!(RFCTRL_MODE_MASK, 0xf07f);
+        assert_eq!(Ch583Radio::phy_bits(PhyMode::Rate1m), rfctrl::PHY_1M);
+        assert_eq!(Ch583Radio::phy_bits(PhyMode::Rate2m), rfctrl::PHY_2M);
+        assert_eq!(Ch583Radio::rfctrl_value(PhyMode::Rate1m, 37), 0x1000 | 37);
+        assert_eq!(Ch583Radio::rfctrl_value(PhyMode::Rate2m, 12), 12);
+
+        // Simulate BB+0 RMW transitioning 1M ch 37 -> 2M ch 12 -> 1M ch 39
+        // while preserving upper init/TX bits and DIR bits.
+        let base = 0x1080_0100u32;
+        let reg_1m = (base & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate1m, 37);
+        assert_eq!(reg_1m & rfctrl::PHY_MASK, rfctrl::PHY_1M);
+        assert_eq!(reg_1m & rfctrl::CH_MASK, 37);
+        assert_eq!(reg_1m & !RFCTRL_MODE_MASK, base);
+
+        let reg_2m = (reg_1m & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate2m, 12);
+        assert_eq!(reg_2m & rfctrl::PHY_MASK, rfctrl::PHY_2M);
+        assert_eq!(reg_2m & rfctrl::CODING_MASK, 0);
+        assert_eq!(reg_2m & rfctrl::CH_MASK, 12);
+        assert_eq!(reg_2m & !RFCTRL_MODE_MASK, base);
+
+        let reg_back = (reg_2m & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate1m, 39);
+        assert_eq!(reg_back & rfctrl::PHY_MASK, rfctrl::PHY_1M);
+        assert_eq!(reg_back & rfctrl::CH_MASK, 39);
+    }
+
+    #[test]
+    fn set_phy_tracks_asymmetric_tx_and_rx() {
+        let mut radio = test_radio(true);
+        radio.set_phy(PhyMode::Rate2m, PhyMode::Rate1m);
+        assert_eq!(radio.phy_tx, PhyMode::Rate2m);
+        assert_eq!(radio.phy_rx, PhyMode::Rate1m);
+        assert_eq!(radio.check_mode(radio.phy_tx), Ok(()));
+        assert_eq!(radio.check_mode(radio.phy_rx), Ok(()));
+    }
+
+    #[test]
+    fn dataflash_geometry_and_frame_addressing() {
+        let flash = Ch583DataFlash;
+        assert_eq!(flash.page_size(), 256);
+        assert_eq!(DATAFLASH_END - DATAFLASH_START, 32 * 1024);
+
+        assert!(dataflash::in_range(0, 256));
+        assert!(dataflash::in_range(0x7F00, 256));
+        assert!(!dataflash::in_range(0x7F00, 257));
+        assert!(!dataflash::in_range(0x8000, 1));
+        assert!(!dataflash::in_range(u32::MAX, 1));
+
+        assert_eq!(dataflash::engine_addr(0), 0x000F_0000);
+        assert_eq!(dataflash::engine_addr(0x7E00), 0x000F_7E00);
+        assert_eq!(dataflash::engine_addr(0x7F00), 0x000F_7F00);
+
+        for slot in Ch583DataFlash::BOND_SLOTS
+            .into_iter()
+            .chain(Ch583DataFlash::CLIENT_ATT_SLOTS)
+        {
+            assert_eq!(slot as usize % flash.page_size(), 0);
+            assert!(dataflash::in_range(slot, flash.page_size()));
+        }
+        assert_ne!(Ch583DataFlash::BOND_SLOTS[0], Ch583DataFlash::BOND_SLOTS[1]);
+        assert_ne!(
+            Ch583DataFlash::CLIENT_ATT_SLOTS[0],
+            Ch583DataFlash::CLIENT_ATT_SLOTS[1]
+        );
     }
 }

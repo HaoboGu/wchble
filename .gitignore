@@ -1,5 +1,6 @@
 /target
 /tools/ch5xx-preflight/target/
+/crates/p256-min/target/
 /local-docs/
 __pycache__/
 **/*.rs.bk

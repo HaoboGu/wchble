@@ -20,8 +20,8 @@ use embassy_sync::channel::Channel;
 /// Default admits the four-octet ACL header plus the 251-octet DLE maximum.
 /// CH573 `small-ram` keeps a 128-byte ceiling (covers HCI Supported Commands
 /// and 27-byte ACL) so that 18 KiB part has enough system stack for Trouble's
-/// `gatt` init. The CH582 GATT fixture opts into the same ceiling for stack
-/// headroom. Other `small-ram` targets, including CH32V208, keep 255 by default.
+/// `gatt` init. Other `small-ram` targets, including CH582 and CH32V208, keep
+/// 255 by default.
 /// `build.rs` sets `hci_packet_128` for CH573 `small-ram` or an explicit
 /// `hci-packet-128` opt-in.
 #[cfg(hci_packet_128)]
