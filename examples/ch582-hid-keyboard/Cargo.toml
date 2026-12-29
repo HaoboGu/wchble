@@ -1,0 +1,82 @@
+[workspace]
+
+[package]
+name = "ch582-hid-keyboard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["privacy"]
+long-run = []
+# LE Secure Connections Just Works through Trouble's security feature.
+# p256-min supplies P-256 ECDH and the CH582 hardware AES block (with a
+# software fallback) supplies AES-128 ECB/CMAC.
+secure = [
+    "trouble-host/security",
+    "dep:embassy-crypto",
+    "dep:p256-min",
+]
+# Acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
+# and never part of a product image: it lets any peer in range erase bonds.
+accept-control = ["secure"]
+# Acceptance: `FALT` truncates the next save so the dual-copy fallback can
+# be tested on hardware.
+bond-fault = ["accept-control", "wchble/storage-fault"]
+# RPA privacy. Implies secure.
+privacy = ["secure"]
+# Acceptance only: 5 s RPA timeout so rotation is observable inside one run.
+rpa-fast = ["privacy"]
+# Filter Accept List connection filtering.
+fal-filter = ["privacy"]
+# Test-only: ask the central for a fixed connection interval over L2CAP.
+conn-params-30 = []
+conn-params-48 = []
+
+[dependencies]
+ch5xx-hal = { path = "../../../ch5xx-hal", features = [
+    "ch582",
+    "rt",
+    "memory-x",
+    "highcode",
+], default-features = false }
+# Keep small single-link HCI rings + 128-byte HCI packets: HID packets are <= 65
+# L2CAP bytes, so 128 B accommodates LESC P-256 keys and maximizes SRAM margin.
+wchble = { path = "../..", features = [
+    "ch583",
+    "controller",
+    "small-ram",
+    "hci-packet-128",
+] }
+qingke-rt = { version = "0.8.4", features = ["highcode"] }
+panic-halt = "1.0"
+static_cell = "2.1"
+portable-atomic = { version = "1.11", features = ["critical-section"] }
+# Local Trouble checkout: 3aa6fd27b89cd5fc35f5c9b4f0c7f66795a14f70 (bt-hci 0.11).
+# 128 is the smallest pool with room for SMP's 65-byte P-256 public key.
+trouble-host = { path = "../../../trouble/host", default-features = false, features = [
+    "peripheral",
+    "gatt",
+    "default-packet-pool",
+    "default-packet-pool-mtu-128",
+    "default-packet-pool-size-8",
+] }
+embassy-sync = { version = "0.8", default-features = false }
+embassy-futures = "0.1"
+embassy-time = { version = "0.5", default-features = false, features = ["tick-hz-1_000_000"] }
+embassy-time-driver = { version = "0.2" }
+critical-section = "1.2"
+heapless = "0.9"
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+p256-min = { path = "../../crates/p256-min", features = ["embassy-crypto"], optional = true }
+
+[profile.release]
+strip = false
+lto = "thin"
+opt-level = "s"
+
+[profile.release.package.trouble-host]
+opt-level = "z"
+
+[profile.release.package.p256-min]
+opt-level = 3
