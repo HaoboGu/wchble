@@ -7945,7 +7945,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "small-ram")]
+    #[cfg(all(feature = "small-ram", not(feature = "dual-link")))]
     #[test]
     fn small_ram_runs_one_link_slot_and_reuses_it() {
         let _guard = test_lock();

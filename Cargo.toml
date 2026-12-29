@@ -87,6 +87,9 @@ hci-packet-128 = []
 # Four concurrent links (1 peripheral + 3 central). Requires the larger
 # non-small-ram HCI rings; not available together with `small-ram`.
 multi-link = []
+# Two concurrent links (1 peripheral + 1 central) while keeping `small-ram`
+# ring depths and Flash-resident `.highcode`.
+dual-link = []
 # PHY scheduler helpers (can be used without full controller).
 phy = []
 # Host-side HID-over-GATT report-map parsing (chip independent).
