@@ -13,10 +13,13 @@ use core::array::from_fn;
 
 use super::conn::{time_reached, ConnError};
 
-/// Active links the scheduler can hold. Two by default; `multi-link` raises
-/// it to four for the official 1 peripheral + 3 central role mix.
-#[cfg(feature = "small-ram")]
+/// Active links the scheduler can hold. One on `small-ram` (two with
+/// `dual-link`), two by default, and four with `multi-link` for the official
+/// 1 peripheral + 3 central role mix.
+#[cfg(all(feature = "small-ram", not(feature = "dual-link")))]
 pub const MAX_LINKS: usize = 1;
+#[cfg(all(feature = "small-ram", feature = "dual-link"))]
+pub const MAX_LINKS: usize = 2;
 #[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
 pub const MAX_LINKS: usize = 4;
 #[cfg(all(not(feature = "small-ram"), not(feature = "multi-link")))]

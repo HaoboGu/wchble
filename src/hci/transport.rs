@@ -35,10 +35,13 @@ const CONTROLLER_TO_HOST_CAPACITY: usize = 2;
 #[cfg(not(feature = "small-ram"))]
 const CONTROLLER_TO_HOST_CAPACITY: usize = 4;
 
-/// Link slots the transport can attribute packets to. `small-ram` builds one,
-/// the default builds two, and `multi-link` builds four for 1P+3C.
-#[cfg(feature = "small-ram")]
+/// Link slots the transport can attribute packets to. `small-ram` builds one
+/// (or two with `dual-link`), the default builds two, and `multi-link` builds
+/// four for 1P+3C.
+#[cfg(all(feature = "small-ram", not(feature = "dual-link")))]
 pub const MAX_LINKS: usize = 1;
+#[cfg(all(feature = "small-ram", feature = "dual-link"))]
+pub const MAX_LINKS: usize = 2;
 #[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
 pub const MAX_LINKS: usize = 4;
 #[cfg(all(not(feature = "small-ram"), not(feature = "multi-link")))]

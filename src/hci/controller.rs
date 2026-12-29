@@ -11,8 +11,10 @@ use bt_hci::controller::ExternalController;
 use super::transport::HciTransport;
 
 /// Number of concurrent command slots in the ExternalController state machine.
-#[cfg(feature = "small-ram")]
+#[cfg(all(feature = "small-ram", not(feature = "dual-link")))]
 const CMD_SLOTS: usize = 2;
+#[cfg(all(feature = "small-ram", feature = "dual-link"))]
+const CMD_SLOTS: usize = 4;
 /// Four links can each have a command in flight; keep headroom above that.
 #[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
 const CMD_SLOTS: usize = 8;

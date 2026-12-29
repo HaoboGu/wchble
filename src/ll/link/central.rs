@@ -49,12 +49,20 @@ struct PendingHost {
     offset: usize,
 }
 
+fn pop_control_slot(slots: &mut [Option<DataPdu>; 2]) -> Option<DataPdu> {
+    let pdu = slots[0].take();
+    if pdu.is_some() {
+        slots[0] = slots[1].take();
+    }
+    pdu
+}
+
 /// One Central-role connection on the shared scheduler contract.
 pub struct CentralLink<E: AesEngine> {
     pub conn: CentralConnection,
     link: LinkSequence,
     control: ControlState,
-    pending_control: Option<DataPdu>,
+    pending_control: [Option<DataPdu>; 2],
     pending_host: Option<PendingHost>,
     acl_tag: Option<TxTag>,
     terminating: Option<u8>,
@@ -120,7 +128,7 @@ impl<E: AesEngine> CentralLink<E> {
                 .with_first_event_bias_us(u32::from(params.win_size) * 625),
             link: LinkSequence::new(),
             control,
-            pending_control: None,
+            pending_control: [None, None],
             pending_host: None,
             acl_tag: None,
             terminating: None,
@@ -313,10 +321,31 @@ impl<E: AesEngine> CentralLink<E> {
         }
     }
 
+    fn push_control(&mut self, pdu: DataPdu) {
+        if self.pending_control[0].is_none() {
+            self.pending_control[0] = Some(pdu);
+        } else {
+            debug_assert!(self.pending_control[1].is_none());
+            self.pending_control[1] = Some(pdu);
+        }
+    }
+
+    fn pop_control(&mut self) -> Option<DataPdu> {
+        let pdu = self.pending_control[0].take();
+        if pdu.is_some() {
+            self.pending_control[0] = self.pending_control[1].take();
+        }
+        pdu
+    }
+
+    fn has_control_room(&self) -> bool {
+        self.pending_control[1].is_none()
+    }
+
     /// True while no control exchange, queued Host data or start procedure
     /// owns the link.
     fn link_idle(&self) -> bool {
-        self.pending_control.is_none()
+        self.pending_control[0].is_none()
             && self.pending_host.is_none()
             && self.terminate_requested.is_none()
             && self.terminating.is_none()
@@ -429,17 +458,17 @@ fn service_dle<E: AesEngine, H: LinkHost>(host: &mut H, l: &mut CentralLink<E>) 
     if let Some((octets, time)) = host.take_data_length_request() {
         l.control.data_length.set_local_tx(octets, time);
         let pdu = l.control.length_request();
-        l.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).expect("length request"));
+        l.push_control(DataPdu::new(3, pdu.as_bytes()).expect("length request"));
         return None;
     }
     if l.control.data_length.requested() {
         return None;
     }
     if let Some(pdu) = l.control.request_length_if_supported() {
-        l.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).expect("length request"));
+        l.push_control(DataPdu::new(3, pdu.as_bytes()).expect("length request"));
     } else if host.allows_feature_request() {
         if let Some(pdu) = l.control.feature_request(false) {
-            l.pending_control = Some(DataPdu::new(3, pdu.as_bytes()).expect("feature request"));
+            l.push_control(DataPdu::new(3, pdu.as_bytes()).expect("feature request"));
         }
     }
     None
@@ -506,7 +535,7 @@ pub(super) fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         host.terminate_committed();
         enc.encrypt(3, &[2, reason], &mut out)
             .map(|len| (3, len, None, Some(reason)))
-    } else if let Some(pdu) = l.pending_control.take() {
+    } else if let Some(pdu) = pop_control_slot(&mut l.pending_control) {
         enc.encrypt(3, pdu.payload(), &mut out)
             .map(|len| (3, len, None, None))
     } else if let Some((bytes, len)) = stage_update(
@@ -665,8 +694,7 @@ fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                 l.apply_data_length(host);
                 match action {
                     ControlAction::Reply(reply) => {
-                        l.pending_control =
-                            Some(DataPdu::new(3, reply.as_bytes()).expect("control reply"));
+                        l.push_control(DataPdu::new(3, reply.as_bytes()).expect("control reply"));
                     }
                     ControlAction::Terminate(reason) => {
                         // The Central transmits before it receives, so this
@@ -1144,7 +1172,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // The start procedure owns the link; with encryption active only
             // an empty PDU may share an event that has nothing prepared.
             l.link.queue(1, &[]).expect("empty PDU");
-        } else if let Some(pdu) = l.pending_control.take() {
+        } else if let Some(pdu) = l.pop_control() {
             l.link.queue(3, pdu.payload()).expect("control PDU fits");
         } else if let Some(reason) = l.terminate_requested.take() {
             l.link.queue(3, &[2, reason]).expect("terminate PDU");
@@ -1310,7 +1338,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         match llid {
             1 if payload.is_empty() => true,
             1 | 2 => host.can_receive_acl(llid, payload.len()),
-            3 => l.pending_control.is_none() && l.terminate_requested.is_none(),
+            3 => l.has_control_room() && l.terminate_requested.is_none(),
             _ => false,
         }
     };
@@ -1411,7 +1439,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                     l.apply_data_length(host);
                                     match action {
                                         ControlAction::Reply(reply) => {
-                                            l.pending_control = Some(
+                                            l.push_control(
                                                 DataPdu::new(3, reply.as_bytes())
                                                     .expect("control reply"),
                                             );
