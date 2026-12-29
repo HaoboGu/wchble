@@ -93,3 +93,6 @@ opt-level = "z"
 
 [profile.release.package.p256-min]
 opt-level = 3
+
+[profile.release.package.wchble]
+opt-level = 3
