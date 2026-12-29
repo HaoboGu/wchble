@@ -3,7 +3,8 @@
 Single-link BLE peripheral on the `ch583` backend combining Trouble Host,
 LE 2M PHY, Data Length Extension (251-byte LL payloads), Channel Selection
 Algorithm #2, LE Secure Connections Just Works bonding in DataFlash, and
-Resolvable Private Address (RPA) privacy.
+Resolvable Private Address (RPA) privacy. LESC P-256 ECDH uses the low-stack
+`crates/p256-min` backend.
 
 ## Identity and GATT database
 
@@ -12,14 +13,13 @@ Resolvable Private Address (RPA) privacy.
   when built with `accept-control`)
 - Vendor service `00001000-b0cd-11ec-871f-d45ddf138840`:
   - `00001001-b0cd-11ec-871f-d45ddf138840`: 4-byte little-endian `u32`
-    (Read, Write, Notify; requires encryption when `secure` is enabled)
+    (Read and Write; requires encryption when `secure` is enabled)
   - `00001002-b0cd-11ec-871f-d45ddf138840` (`accept-control` only): lab-only
-    bond control (`DEL!`, `WIPE`, `FALT`)
-- Nordic UART-style echo service `6e400001-b5a3-f393-e0a9-e50e24dcca9e`
-  (RX `6e400002-...`, TX Notify `6e400003-...`)
-- Persistence: dual-copy bond and client-ATT storage in CH582 DataFlash
-  (`0x0007_0000..0x0007_8000`, last four 256-byte pages); link-layer CCM uses
-  software AES-128; DRBG entropy is seeded from internal ADC temperature noise.
+    read/write value for bond control (`DEL!`, `WIPE`, `FALT`) and encrypted
+    long-write/large-ACL testing (up to 160 bytes)
+- Persistence: dual-copy bond storage in the CH582 DataFlash pages at offsets
+  `0x7E00` and `0x7F00`; link-layer CCM uses software AES-128, and DRBG
+  entropy is seeded from internal ADC temperature noise.
 - Status LED on `PB4` (active-low): slow pulse = advertising, double pulse =
   connected, triple pulse = fault, long pulse = run complete (120 s default,
   360 s with `long-run`).
@@ -29,10 +29,10 @@ Resolvable Private Address (RPA) privacy.
 | Feature | Effect |
 | --- | --- |
 | `privacy` (default) | Enables `secure`, local RPA generation/rotation (900 s), and peer RPA resolution |
-| `secure` | Enables Trouble LESC Just Works pairing, DataFlash bond/CCCD persistence, and ADC entropy seeding |
+| `secure` | Enables Trouble LESC Just Works pairing, DataFlash bond persistence, and ADC entropy seeding |
 | `rpa-fast` | Shortens RPA rotation timeout to 5 s (implies `privacy`) |
 | `fal-filter` | Enables Filter Accept List connection filtering once at least one bond exists (implies `privacy`) |
-| `accept-control` | Exposes the unauthenticated bond-control characteristic (implies `secure`) |
+| `accept-control` | Exposes the unauthenticated up-to-160-byte bond-control/diagnostic characteristic (implies `secure`) |
 | `bond-fault` | Enables truncated-write fault injection for dual-copy recovery testing (implies `accept-control`) |
 | `phy-peer` | Leaves LE 2M PHY initiation to the central instead of requesting it after connect |
 | `long-run` | Extends the finite run from 120 s to 360 s |

@@ -3,6 +3,7 @@ resolver = "2"
 members = ["."]
 default-members = ["."]
 exclude = [
+    "crates/p256-min",
     "examples/ch32v208-ble",
     "examples/ch32v208-rf-smoke",
     "examples/ch32v208-trouble-adv",
@@ -81,7 +82,7 @@ controller = ["dep:bt-hci", "dep:critical-section", "dep:embassy-sync", "dep:emb
 # controller command slots 4->2. Not for throughput tests.
 small-ram = []
 # Opt into 128-byte HCI packets. CH573 with `small-ram` selects this ceiling
-# automatically. CH582's GATT fixture and host tests opt in explicitly.
+# automatically; other small-RAM builds retain the 255-byte default.
 hci-packet-128 = []
 # Four concurrent links (1 peripheral + 3 central). Requires the larger
 # non-small-ram HCI rings; not available together with `small-ram`.

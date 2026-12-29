@@ -13,12 +13,13 @@ default = ["privacy"]
 # 360 s finite run instead of 120 s.
 long-run = []
 # LE Secure Connections Just Works through Trouble's security feature.
-# The RustCrypto backend supplies AES-128 ECB/CMAC and P-256 ECDH; the RNG
-# driver is provided by this example and seeded from measured ADC noise.
+# p256-min supplies P-256 ECDH, the CH582 hardware AES block (with a software
+# fallback) supplies AES-128 ECB/CMAC, and the RNG driver is provided by this
+# example and seeded from measured ADC noise.
 secure = [
     "trouble-host/security",
     "dep:embassy-crypto",
-    "dep:embassy-crypto-rustcrypto",
+    "dep:p256-min",
 ]
 # Acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
 # and never part of a product image: it lets any peer in range erase bonds.
@@ -43,15 +44,13 @@ ch5xx-hal = { path = "../../../ch5xx-hal", features = [
     "memory-x",
     "highcode",
 ], default-features = false }
-# Keep the small single-link HCI rings while allowing enough room for a
-# DLE-sized 128-byte HCI fragment without allocating full-size rings.
+# Keep the small single-link HCI rings. CH582 uses the default 255-byte HCI
+# packet capacity so full 251-byte encrypted DLE PDUs reach the Host.
 wchble = { path = "../..", features = [
     "ch583",
     "controller",
     "small-ram",
-    "hci-packet-128",
 ] }
-qingke-rt = { version = "0.8.4", features = ["highcode"] }
 panic-halt = "1.0"
 static_cell = "2.1"
 portable-atomic = { version = "1.11", features = ["critical-section"] }
@@ -60,6 +59,7 @@ portable-atomic = { version = "1.11", features = ["critical-section"] }
 trouble-host = { path = "../../../trouble/host", default-features = false, features = [
     "peripheral",
     "gatt",
+    "att-queued-writes",
     "default-packet-pool",
     "default-packet-pool-mtu-128",
     "default-packet-pool-size-8",
@@ -74,15 +74,16 @@ critical-section = "1.2"
 heapless = "0.9"
 # Same pinned Embassy revision as the local Trouble checkout (bt-hci 0.11).
 embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
-embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true, features = [
-    "embassy-crypto-aes128-ecb",
-    "embassy-crypto-aes128-cmac",
-    "embassy-crypto-p256-ecdh",
-] }
+# P-256 ECDH uses the low-stack p256-min ladder backend. AES-128 ECB/CMAC is
+# supplied by the example's CH583 hardware adapter (src/aes_crypto.rs).
+p256-min = { path = "../../crates/p256-min", features = ["embassy-crypto"], optional = true }
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+qingke-rt = { version = "0.8.4", features = ["highcode"] }
 
 [profile.release]
 strip = false
-lto = true
+lto = "thin"
 opt-level = "s"
 
 # Pairing and P-256 have very deep call trees. Size-first optimization keeps
@@ -90,11 +91,5 @@ opt-level = "s"
 [profile.release.package.trouble-host]
 opt-level = "z"
 
-[profile.release.package.embassy-crypto-rustcrypto]
-opt-level = 3
-
-[profile.release.package.primeorder]
-opt-level = 3
-
-[profile.release.package.p256]
+[profile.release.package.p256-min]
 opt-level = 3

@@ -19,6 +19,7 @@ static mut RL_EXPECTED: [(u8, [u8; 6], [u8; 16]); MAX_BONDS] = [EXPECTED_EMPTY; 
 static mut RL_EXPECTED_LEN: usize = 0;
 
 const EXPECTED_EMPTY: (u8, [u8; 6], [u8; 16]) = (0, [0; 6], [0; 16]);
+const WRITE_RETRY_LIMIT: u8 = 5;
 
 /// Shared request slots, reachable from both the RF owner and the Host future.
 pub fn signals() -> &'static BondSignals {
@@ -47,6 +48,14 @@ pub fn boot_bonds() -> &'static [PersistedBond] {
         let count = core::ptr::addr_of!(BOOT_COUNT).read_volatile();
         core::slice::from_raw_parts(core::ptr::addr_of!(BOOT_BONDS).cast(), count)
     }
+}
+
+/// Drop the boot snapshot after an explicit delete or wipe. The live
+/// resolving-list expectation is cleared by the caller at the same time.
+#[cfg_attr(not(feature = "accept-control"), allow(dead_code))]
+pub fn clear_boot_bonds() {
+    // SAFETY: single-threaded; the Host and RF loop do not run concurrently.
+    unsafe { core::ptr::addr_of_mut!(BOOT_COUNT).write_volatile(0) };
 }
 
 /// Local IRK in use, or all zero when this boot does not use privacy.
@@ -232,10 +241,13 @@ pub fn observe_max(index: usize, value: u32) {
 /// Requests set by the Host and consumed by the RF owner.
 pub struct BondSignals {
     pending: Cell<Option<BondSnapshot>>,
+    save_attempts: Cell<u8>,
     /// `DEL!`: remove the in-memory bonds and write a tombstone.
     pub delete: Cell<bool>,
+    delete_attempts: Cell<u8>,
     /// `WIPE`: erase both slots (acceptance setup).
     pub wipe: Cell<bool>,
+    wipe_attempts: Cell<u8>,
     /// `FALT`: truncate the next save on purpose (needs `bond-fault`).
     pub fault: Cell<bool>,
     /// Set by the RF owner once every expected peer IRK is in the controller.
@@ -251,8 +263,11 @@ impl BondSignals {
     pub const fn new() -> Self {
         Self {
             pending: Cell::new(None),
+            save_attempts: Cell::new(0),
             delete: Cell::new(false),
+            delete_attempts: Cell::new(0),
             wipe: Cell::new(false),
+            wipe_attempts: Cell::new(0),
             fault: Cell::new(false),
             rl_ready: Cell::new(false),
             writes_blocked: Cell::new(false),
@@ -262,19 +277,75 @@ impl BondSignals {
 
     /// Replace the snapshot that is waiting to be written.
     pub fn set_pending(&self, snapshot: BondSnapshot) {
+        self.save_attempts.set(0);
         self.pending.replace(Some(snapshot));
+    }
+
+    /// Requeue a failed save until the bounded retry budget is exhausted.
+    pub fn retry_pending(&self, snapshot: BondSnapshot) -> bool {
+        let attempt = self.save_attempts.get().saturating_add(1);
+        if attempt >= WRITE_RETRY_LIMIT {
+            self.save_attempts.set(0);
+            return false;
+        }
+        self.save_attempts.set(attempt);
+        self.pending.replace(Some(snapshot));
+        true
+    }
+
+    pub fn save_succeeded(&self) {
+        self.save_attempts.set(0);
     }
 
     pub fn take_pending(&self) -> Option<BondSnapshot> {
         self.pending.take()
     }
 
+    #[cfg_attr(not(feature = "accept-control"), allow(dead_code))]
+    pub fn request_delete(&self) {
+        self.delete_attempts.set(0);
+        self.delete.set(true);
+    }
+
+    pub fn delete_succeeded(&self) {
+        self.delete_attempts.set(0);
+    }
+
+    pub fn retry_delete(&self) -> bool {
+        retry_flag(&self.delete, &self.delete_attempts)
+    }
+
+    #[cfg_attr(not(feature = "accept-control"), allow(dead_code))]
+    pub fn request_wipe(&self) {
+        self.wipe_attempts.set(0);
+        self.wipe.set(true);
+    }
+
+    pub fn wipe_succeeded(&self) {
+        self.wipe_attempts.set(0);
+    }
+
+    pub fn retry_wipe(&self) -> bool {
+        retry_flag(&self.wipe, &self.wipe_attempts)
+    }
+
     /// Drop a queued snapshot. A delete/wipe must not be undone by a snapshot
     /// captured before it, for either store.
     pub fn discard_pending(&self) {
         self.pending.set(None);
-        crate::client_att::signals().discard_pending();
+        self.save_attempts.set(0);
     }
+}
+
+fn retry_flag(request: &Cell<bool>, attempts: &Cell<u8>) -> bool {
+    let attempt = attempts.get().saturating_add(1);
+    if attempt >= WRITE_RETRY_LIMIT {
+        attempts.set(0);
+        return false;
+    }
+    attempts.set(attempt);
+    request.set(true);
+    true
 }
 
 /// Convert a Host bond into the stored record.

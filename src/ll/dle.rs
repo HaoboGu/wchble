@@ -125,6 +125,18 @@ const fn clamp(value: u16, min: u16, max: u16) -> u16 {
     }
 }
 
+/// Cap the advertised receive payload by the largest Host ACL fragment that
+/// fits in one HCI packet. A larger receive window can deadlock the Bridge on
+/// a 128-byte transport because the incoming PDU cannot be handed to the Host.
+const fn local_rx_octets_for_hci(hci_packet_capacity: usize) -> u16 {
+    let host_acl = hci_packet_capacity.saturating_sub(4);
+    if host_acl < LL_MAX_PLAINTEXT as usize {
+        host_acl as u16
+    } else {
+        LL_MAX_PLAINTEXT
+    }
+}
+
 /// Per-direction DLE state for one link.
 ///
 /// Every octet field counts payload octets, MIC excluded (§4.5.10); the MIC
@@ -163,7 +175,7 @@ impl Default for DataLength {
 impl DataLength {
     pub const fn new() -> Self {
         Self {
-            local_rx_octets: LL_MAX_PLAINTEXT,
+            local_rx_octets: local_rx_octets_for_hci(crate::hci::transport::HCI_PACKET_CAPACITY),
             local_rx_time: LL_MAX_TIME_US,
             local_tx_octets: LL_MAX_PLAINTEXT,
             local_tx_time: LL_MAX_TIME_US,
@@ -423,6 +435,23 @@ mod tests {
         assert_eq!(dle.rx_octets(false), 247);
         assert_eq!(dle.rx_octets(true), 251);
         assert_eq!(dle.tx_plaintext(), 247);
+    }
+
+    #[test]
+    fn local_rx_octets_are_capped_to_the_hci_packet() {
+        let dle = DataLength::new();
+        let hci_limit = crate::hci::transport::HCI_PACKET_CAPACITY.saturating_sub(4);
+        let expected = (LL_MAX_PLAINTEXT as usize).min(hci_limit) as u16;
+        assert_eq!(dle.local_params().max_rx_octets, expected);
+        assert_eq!(
+            dle.local_params().max_rx_octets,
+            local_rx_octets_for_hci(crate::hci::transport::HCI_PACKET_CAPACITY)
+        );
+
+        // A 128-byte HCI packet leaves 124 bytes for the ACL payload, so the
+        // advertised DLE receive window must not claim the full 247 bytes.
+        assert_eq!(local_rx_octets_for_hci(128), 124);
+        assert_eq!(local_rx_octets_for_hci(255), LL_MAX_PLAINTEXT);
     }
 
     #[test]

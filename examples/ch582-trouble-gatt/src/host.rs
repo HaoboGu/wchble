@@ -6,11 +6,11 @@ use core::future::pending;
 
 use embassy_futures::join::join;
 #[cfg(feature = "secure")]
-use embassy_futures::select::{select3, Either3};
+use embassy_futures::select::{select4, Either4};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 #[cfg(feature = "secure")]
 use embassy_time::{Duration, Instant, Timer};
-#[cfg(feature = "fal-filter")]
+#[cfg(any(feature = "fal-filter", feature = "accept-control"))]
 use heapless::Vec;
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
@@ -38,6 +38,8 @@ pub const RANDOM_ADDRESS: [u8; 6] = [0x83, 0x00, 0x00, 0xee, 0xff, 0xc1];
 #[cfg(feature = "accept-control")]
 pub const BOND_CONTROL_UUID: Uuid =
     Uuid::new_long(0x00001002_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
+#[cfg(feature = "accept-control")]
+pub const CONTROL_VALUE_LEN: usize = 160;
 
 #[cfg(feature = "secure")]
 const BOND_CAPACITY: usize = crate::bond::MAX_BONDS;
@@ -49,6 +51,9 @@ const BOND_CAPACITY: usize = 10;
 // sufficient and avoids reserving another large channel queue in SRAM.
 type Resources = HostResources<DefaultPacketPool, 1, 1, 1, BOND_CAPACITY>;
 static RESOURCES: StaticCell<Resources> = StaticCell::new();
+static VALUE_STORAGE: StaticCell<[u8; 4]> = StaticCell::new();
+#[cfg(feature = "accept-control")]
+static CONTROL_STORAGE: StaticCell<[u8; CONTROL_VALUE_LEN]> = StaticCell::new();
 
 #[cfg(feature = "secure")]
 const VALUE_PERMISSION: PermissionLevel = PermissionLevel::EncryptionRequired;
@@ -147,8 +152,9 @@ pub const STAT_VALUE: usize = 6;
 pub const STAT_ERRORS: usize = 7;
 pub const STAT_LAST_ERROR: usize = 8;
 pub const STAT_OTHER: usize = 9;
-pub const STAT_SUBSCRIBED: usize = 10;
 pub const STAT_ADVERTISE_ATTEMPTS: usize = 11;
+#[cfg(feature = "accept-control")]
+pub const STAT_CONTROL_LEN: usize = 12;
 #[cfg(feature = "secure")]
 pub const STAT_SECURITY: usize = 15;
 #[cfg(feature = "secure")]
@@ -162,6 +168,10 @@ pub const SECURITY_FAILED: u32 = 4;
 
 #[cfg(feature = "secure")]
 const SECURITY_REQUEST_DELAY_MS: u64 = 2_000;
+#[cfg(feature = "secure")]
+const SECURITY_RETRY_DELAY_MS: u64 = 500;
+#[cfg(feature = "secure")]
+const SECURITY_RETRY_LIMIT: u8 = 2;
 
 pub const PHASE_STARTING: u32 = 1;
 pub const PHASE_ADVERTISING: u32 = 2;
@@ -236,14 +246,14 @@ struct Gatt<'a> {
     server: AttributeServer<'a, NoopRawMutex, DefaultPacketPool, 5, 1>,
     value: Characteristic<u32>,
     #[cfg(feature = "accept-control")]
-    control: Characteristic<[u8; 4]>,
+    control: Characteristic<Vec<u8, CONTROL_VALUE_LEN>>,
 }
 
 // Keep the temporary AttributeTable out of the pinned Host future.
 #[inline(never)]
 fn build_gatt<'a>(
     storage: &'a mut [u8; 4],
-    #[cfg(feature = "accept-control")] control_storage: &'a mut [u8; 4],
+    #[cfg(feature = "accept-control")] control_storage: &'a mut [u8],
 ) -> Gatt<'a> {
     // Keep only the services required by this fixture. The table lives in the
     // pinned Host future, so each unused attribute directly costs stack.
@@ -261,11 +271,11 @@ fn build_gatt<'a>(
         .build();
     // Unauthenticated lab commands: DEL! / WIPE / FALT. Acceptance images only.
     #[cfg(feature = "accept-control")]
-    let control: Characteristic<[u8; 4]> = vendor
+    let control: Characteristic<Vec<u8, CONTROL_VALUE_LEN>> = vendor
         .add_characteristic(
             BOND_CONTROL_UUID,
-            [CharacteristicProp::Write],
-            [0u8; 4],
+            [CharacteristicProp::Read, CharacteristicProp::Write],
+            Vec::new(),
             control_storage,
         )
         .build();
@@ -280,6 +290,24 @@ fn build_gatt<'a>(
 }
 
 pub type HostStack = Stack<'static, wchble::hci::SoftController, DefaultPacketPool>;
+
+#[cfg(feature = "secure")]
+fn snapshot_bonds(stack: &HostStack) -> crate::bond::BondSnapshot {
+    stack.with_bond_information(|bonds| {
+        let mut list = crate::bond::BondSnapshot::new();
+        for entry in bonds {
+            let _ = list.push(entry.clone());
+        }
+        list
+    })
+}
+
+#[cfg(feature = "secure")]
+fn persist_live_bonds(stack: &HostStack) {
+    let snapshot = snapshot_bonds(stack);
+    crate::bond::set_rl_expected_from_snapshot(&snapshot);
+    crate::bond::signals().set_pending(snapshot);
+}
 
 // Trouble generates its LESC public key during initialization. Finish that
 // work before allocating the large firmware futures.
@@ -332,18 +360,16 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
 
-    let mut storage = [0u8; 4];
-    #[cfg(feature = "accept-control")]
-    let mut control_storage = [0u8; 4];
+    let storage = VALUE_STORAGE.init([0u8; 4]);
     let Gatt {
         server,
         value,
         #[cfg(feature = "accept-control")]
         control,
     } = build_gatt(
-        &mut storage,
+        storage,
         #[cfg(feature = "accept-control")]
-        &mut control_storage,
+        &mut CONTROL_STORAGE.init([0u8; CONTROL_VALUE_LEN])[..],
     );
 
     let runner_task = async {
@@ -463,13 +489,14 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
             };
             stats.inc(STAT_CONNECTIONS);
             stats.phase(PHASE_CONNECTED);
-            stats.set(STAT_SUBSCRIBED, 0);
             // LESC's synchronous P-256 shared-secret calculation takes longer
             // than BlueZ's default 420 ms supervision timeout. Use the LL
             // Connection Parameters Request procedure to secure enough link
-            // margin before starting pairing.
+            // margin before starting pairing. Drive it concurrently with the
+            // connection event loop so discovery traffic is not allowed to
+            // fill the Host receive path while the request is in flight.
             #[cfg(feature = "secure")]
-            {
+            let mut update_connection_params = core::pin::pin!(async {
                 let params = RequestedConnParams {
                     min_connection_interval: Duration::from_millis(30),
                     max_connection_interval: Duration::from_millis(50),
@@ -486,9 +513,11 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                 {
                     stats.error(21);
                 }
-            }
+            });
+            #[cfg(feature = "secure")]
+            let mut update_done = false;
             // Request 2M once the link exists. The secure build waits for the
-            // Connection Parameters Request procedure to finish so the PHY
+            // connection-parameter command to complete so the PHY
             // update cannot collide with it. `phy-peer` leaves the request to
             // the central so the two cannot collide.
             #[cfg(all(not(feature = "secure"), not(feature = "phy-peer")))]
@@ -503,8 +532,10 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
             #[cfg(feature = "secure")]
             let mut security_deadline =
                 Some(Instant::now() + Duration::from_millis(SECURITY_REQUEST_DELAY_MS));
+            #[cfg(feature = "secure")]
+            let mut security_retries = 0u8;
             #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
-            let mut phy_request = Some(Instant::now() + Duration::from_millis(1_500));
+            let mut phy_request = None;
             #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
             let mut phy_in_flight = false;
             #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
@@ -549,6 +580,13 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                             None => pending::<()>().await,
                         }
                     };
+                    let update_timer = async {
+                        if update_done {
+                            pending::<()>().await
+                        } else {
+                            update_connection_params.as_mut().await
+                        }
+                    };
                     #[cfg(not(feature = "phy-peer"))]
                     let phy_timer = async {
                         match phy_request {
@@ -557,16 +595,33 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                         }
                     };
                     #[cfg(not(feature = "phy-peer"))]
-                    match select3(connection.next(), security_timer, phy_timer).await {
-                        Either3::First(event) => Some(event),
-                        Either3::Second(()) => None,
-                        Either3::Third(()) => continue,
+                    match select4(connection.next(), security_timer, phy_timer, update_timer).await
+                    {
+                        Either4::First(event) => Some(event),
+                        Either4::Second(()) => None,
+                        Either4::Third(()) => continue,
+                        Either4::Fourth(()) => {
+                            update_done = true;
+                            phy_request = Some(Instant::now() + Duration::from_millis(1_500));
+                            continue;
+                        }
                     }
                     #[cfg(feature = "phy-peer")]
-                    match select3(connection.next(), security_timer, pending::<()>()).await {
-                        Either3::First(event) => Some(event),
-                        Either3::Second(()) => None,
-                        Either3::Third(()) => continue,
+                    match select4(
+                        connection.next(),
+                        security_timer,
+                        pending::<()>(),
+                        update_timer,
+                    )
+                    .await
+                    {
+                        Either4::First(event) => Some(event),
+                        Either4::Second(()) => None,
+                        Either4::Third(()) => continue,
+                        Either4::Fourth(()) => {
+                            update_done = true;
+                            continue;
+                        }
                     }
                 };
                 #[cfg(not(feature = "secure"))]
@@ -577,7 +632,6 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                 match event {
                     GattConnectionEvent::Disconnected { .. } => {
                         stats.inc(STAT_DISCONNECTS);
-                        stats.set(STAT_SUBSCRIBED, 0);
                         break;
                     }
                     GattConnectionEvent::Gatt { event } => {
@@ -616,19 +670,22 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                                 Err(_) => fatal(stats, 17).await,
                             };
                             crate::bond::bump(crate::bond::STAT_CONTROL_WRITES);
-                            match &command {
+                            stats.set(STAT_CONTROL_LEN, command.len() as u32);
+                            match command.as_slice() {
                                 b"DEL!" => {
                                     crate::bond::bump(crate::bond::STAT_CLEAR_REQUESTS);
                                     remove_all_bonds();
+                                    crate::bond::clear_boot_bonds();
                                     crate::bond::set_rl_expected(&[]);
                                     crate::bond::signals().discard_pending();
-                                    crate::bond::signals().delete.set(true);
+                                    crate::bond::signals().request_delete();
                                 }
                                 b"WIPE" => {
                                     remove_all_bonds();
+                                    crate::bond::clear_boot_bonds();
                                     crate::bond::set_rl_expected(&[]);
                                     crate::bond::signals().discard_pending();
-                                    crate::bond::signals().wipe.set(true);
+                                    crate::bond::signals().request_wipe();
                                 }
                                 b"FALT" => crate::bond::signals().fault.set(true),
                                 _ => crate::bond::bump(crate::bond::STAT_MALFORMED_CONTROL_WRITES),
@@ -648,22 +705,23 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                         }
                         if let Some(bond) = bond {
                             crate::bond::echo(&bond);
-                            let snapshot = stack.with_bond_information(|bonds| {
-                                let mut list = crate::bond::BondSnapshot::new();
-                                for entry in bonds {
-                                    let _ = list.push(entry.clone());
-                                }
-                                list
-                            });
-                            crate::bond::set_rl_expected_from_snapshot(&snapshot);
-                            crate::bond::signals().set_pending(snapshot);
+                            persist_live_bonds(stack);
                         } else {
                             crate::bond::bump(crate::bond::STAT_PAIRS_WITHOUT_BOND);
                         }
                     }
                     #[cfg(feature = "secure")]
                     GattConnectionEvent::Encrypted { .. } => {
+                        security_retries = 0;
                         stats.set(STAT_SECURITY, SECURITY_ENCRYPTED);
+                    }
+                    #[cfg(feature = "secure")]
+                    GattConnectionEvent::BondLost => {
+                        let identity = connection.raw().peer_identity();
+                        if stack.remove_bond_information(identity).is_ok() {
+                            crate::bond::bump(crate::bond::STAT_IN_MEMORY_REMOVED);
+                        }
+                        persist_live_bonds(stack);
                     }
                     #[cfg(all(feature = "secure", not(feature = "phy-peer")))]
                     GattConnectionEvent::ConnectionParamsUpdated { .. }
@@ -675,6 +733,23 @@ pub async fn run(stack: &HostStack, stats: &HostStats) -> ! {
                     GattConnectionEvent::PairingFailed(_) => {
                         stats.error(15);
                         stats.set(STAT_SECURITY, SECURITY_FAILED);
+                        // Trouble inserts the prospective bond before link
+                        // encryption completes. Remove that transient RAM entry
+                        // so a failed DHKey/encryption attempt cannot be offered
+                        // on the next reconnect.
+                        if connection.raw().is_bonded_peer() {
+                            let identity = connection.raw().peer_identity();
+                            if stack.remove_bond_information(identity).is_ok() {
+                                crate::bond::bump(crate::bond::STAT_IN_MEMORY_REMOVED);
+                            }
+                            persist_live_bonds(stack);
+                        }
+                        if security_retries < SECURITY_RETRY_LIMIT {
+                            security_retries += 1;
+                            security_deadline = Some(
+                                Instant::now() + Duration::from_millis(SECURITY_RETRY_DELAY_MS),
+                            );
+                        }
                     }
                     GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
                         #[cfg(all(feature = "secure", not(feature = "phy-peer")))]

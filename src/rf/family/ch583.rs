@@ -757,6 +757,102 @@ impl LinkRadio for Ch583Radio {
     }
 }
 
+/// AES-128 block engine for CH582/CH583.
+///
+/// The register block at [`AES_BASE`] is shared with the RF IP and is only
+/// usable after [`Ch583Radio::init`]. The key and encrypt mode stay loaded;
+/// callers that share the block with RF traffic must call [`AesEngine::reload`]
+/// before each operation.
+#[cfg(feature = "controller")]
+pub use aes_block::Ch583Aes;
+
+#[cfg(feature = "controller")]
+mod aes_block {
+    use super::AES_BASE;
+    use crate::crypto::{AesEngine, AesEngineError};
+    use crate::rf::regs;
+
+    const CFG: usize = 0x00;
+    const DATA: usize = 0x18;
+    const KEY: usize = 0x28;
+    const RESET: u32 = 0x100;
+    const MODE_ENCRYPT: u32 = 0;
+    const START: u32 = 0x1;
+    const TIMEOUT_SPINS: u32 = 200_000;
+
+    #[derive(Debug)]
+    pub struct Ch583Aes {
+        key: [u8; 16],
+    }
+
+    impl Ch583Aes {
+        /// Load a session key. Call [`Ch583Radio::init`] first.
+        pub fn new(key: &[u8; 16]) -> Self {
+            let mut engine = Self { key: *key };
+            engine.load();
+            engine
+        }
+
+        /// Rewrite the key/mode registers after RF use has displaced them.
+        #[cfg_attr(
+            all(target_arch = "riscv32", not(feature = "small-ram")),
+            link_section = ".highcode"
+        )]
+        fn load(&mut self) {
+            unsafe {
+                regs::write(AES_BASE, CFG, RESET);
+                regs::write(AES_BASE, CFG, MODE_ENCRYPT);
+                for i in 0..4 {
+                    regs::write(AES_BASE, KEY + 4 * i, le_word(&self.key[4 * i..]));
+                }
+            }
+        }
+    }
+
+    fn le_word(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    #[cfg(feature = "controller")]
+    impl crate::hci::link::AesFromKey for Ch583Aes {
+        fn from_key(key: &[u8; 16]) -> Self {
+            Self::new(key)
+        }
+    }
+
+    impl AesEngine for Ch583Aes {
+        fn reload(&mut self) {
+            self.load();
+        }
+
+        #[cfg_attr(
+            all(target_arch = "riscv32", not(feature = "small-ram")),
+            link_section = ".highcode"
+        )]
+        fn encrypt_block(&mut self, block: &mut [u8; 16]) -> Result<(), AesEngineError> {
+            unsafe {
+                for i in 0..4 {
+                    regs::write(AES_BASE, DATA + 4 * i, le_word(&block[4 * i..]));
+                }
+                regs::write(AES_BASE, CFG, regs::read(AES_BASE, CFG) | START);
+                let mut spins = 0u32;
+                while regs::read(AES_BASE, CFG) & START != 0 {
+                    spins += 1;
+                    if spins > TIMEOUT_SPINS {
+                        return Err(AesEngineError::Timeout);
+                    }
+                    core::hint::spin_loop();
+                }
+                for i in 0..4 {
+                    let word = regs::read(AES_BASE, DATA + 4 * i);
+                    block[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// DataFlash (EEPROM) backend for the CH582/CH583 serial flash engine.
 ///
 /// The 32 KiB region at [`DATAFLASH_START`] (`0x0007_0000..0x0007_8000`) is
@@ -835,67 +931,80 @@ mod dataflash {
     }
 
     #[inline(always)]
-    pub(super) unsafe fn end() {
-        unsafe {
-            while (r8(FLASH_CTRL) as i8) < 0 {}
-            w8(FLASH_CTRL, 0);
+    unsafe fn wait_ready() -> Result<(), crate::storage::FlashError> {
+        let mut spins = WAIT_SPINS;
+        while (unsafe { r8(FLASH_CTRL) } as i8) < 0 {
+            spins -= 1;
+            if spins == 0 {
+                return Err(crate::storage::FlashError::Timeout);
+            }
         }
+        Ok(())
     }
 
     #[inline(always)]
-    pub(super) unsafe fn read_byte() -> u8 {
-        unsafe {
-            while (r8(FLASH_CTRL) as i8) < 0 {}
-            r8(FLASH_DATA)
-        }
+    pub(super) unsafe fn end() -> Result<(), crate::storage::FlashError> {
+        let ready = unsafe { wait_ready() };
+        unsafe { w8(FLASH_CTRL, 0) };
+        ready
     }
 
     #[inline(always)]
-    pub(super) unsafe fn out(value: u8) {
-        unsafe {
-            while (r8(FLASH_CTRL) as i8) < 0 {}
-            w8(FLASH_DATA, value);
-        }
+    pub(super) unsafe fn read_byte() -> Result<u8, crate::storage::FlashError> {
+        unsafe { wait_ready()? };
+        Ok(unsafe { r8(FLASH_DATA) })
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn out(value: u8) -> Result<(), crate::storage::FlashError> {
+        unsafe { wait_ready()? };
+        unsafe { w8(FLASH_DATA, value) };
+        Ok(())
     }
 
     /// Start a non-read command at engine address `addr`.
     #[inline(always)]
-    pub(super) unsafe fn addr(command: u8, addr: u32) {
+    pub(super) unsafe fn addr(command: u8, addr: u32) -> Result<(), crate::storage::FlashError> {
         unsafe {
             beg(6);
-            end();
+            end()?;
             beg(command);
-            out((addr >> 16) as u8);
-            out((addr >> 8) as u8);
-            out(addr as u8);
+            out((addr >> 16) as u8)?;
+            out((addr >> 8) as u8)?;
+            out(addr as u8)?;
         }
+        Ok(())
     }
 
     /// Start a read command; the engine expects the five-byte frame.
     #[inline(always)]
-    pub(super) unsafe fn read_addr(command: u8, addr: u32) {
+    pub(super) unsafe fn read_addr(
+        command: u8,
+        addr: u32,
+    ) -> Result<(), crate::storage::FlashError> {
         unsafe {
             beg(command);
-            out((addr >> 16) as u8);
-            out((addr >> 8) as u8);
-            out(addr as u8);
-            out(0);
-            out(0);
+            out((addr >> 16) as u8)?;
+            out((addr >> 8) as u8)?;
+            out(addr as u8)?;
+            out(0)?;
+            out(0)?;
         }
+        Ok(())
     }
 
     /// Poll command 5 until completion (`Ok(true)`), rejection (`Ok(false)`),
-    /// or timeout (`Err(())`).
+    /// or timeout.
     #[inline(always)]
-    unsafe fn poll_status() -> core::result::Result<bool, ()> {
+    unsafe fn poll_status() -> Result<bool, crate::storage::FlashError> {
         unsafe {
             let mut spins = WAIT_SPINS;
             loop {
-                end();
+                end()?;
                 beg(5);
-                let _ = read_byte();
-                let status = read_byte();
-                end();
+                let _ = read_byte()?;
+                let status = read_byte()?;
+                end()?;
                 if status == STATUS_DONE {
                     return Ok(true);
                 }
@@ -904,7 +1013,7 @@ mod dataflash {
                 }
                 spins -= 1;
                 if spins == 0 {
-                    return Err(());
+                    return Err(crate::storage::FlashError::Timeout);
                 }
             }
         }
@@ -920,11 +1029,11 @@ mod dataflash {
     /// Issue a command closure and retry on transient `0x02` rejection.
     #[inline(always)]
     pub(super) unsafe fn run_checked(
-        mut issue: impl FnMut(),
+        mut issue: impl FnMut() -> Result<(), crate::storage::FlashError>,
     ) -> core::result::Result<(), crate::storage::FlashError> {
         let mut attempt = 1;
         loop {
-            issue();
+            issue()?;
             match unsafe { poll_status() } {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
@@ -934,7 +1043,7 @@ mod dataflash {
                     attempt += 1;
                     unsafe { settle() };
                 }
-                Err(()) => return Err(crate::storage::FlashError::Timeout),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -970,7 +1079,7 @@ mod dataflash {
     unsafe fn restore_interrupts(_saved: usize) {}
 
     #[inline(always)]
-    unsafe fn unlock_and_reset() {
+    unsafe fn unlock_and_reset() -> Result<(), crate::storage::FlashError> {
         unsafe {
             w8(SAFE_ACCESS_SIG, 0x57);
             w8(SAFE_ACCESS_SIG, 0xA8);
@@ -978,7 +1087,7 @@ mod dataflash {
             w8(SAFE_ACCESS_SIG, 0x00);
             w8(FLASH_CTRL, 0x04);
             beg(0xFF);
-            end();
+            end()
         }
     }
 
@@ -993,10 +1102,16 @@ mod dataflash {
     }
 
     #[inline(always)]
-    pub(super) unsafe fn unlocked<T>(body: impl FnOnce() -> T) -> T {
+    pub(super) unsafe fn unlocked<T>(
+        body: impl FnOnce() -> Result<T, crate::storage::FlashError>,
+    ) -> Result<T, crate::storage::FlashError> {
         unsafe {
             let saved = disable_interrupts();
-            unlock_and_reset();
+            if let Err(error) = unlock_and_reset() {
+                lock();
+                restore_interrupts(saved);
+                return Err(error);
+            }
             let result = body();
             lock();
             restore_interrupts(saved);
@@ -1041,16 +1156,16 @@ impl crate::storage::FlashRegion for Ch583DataFlash {
                     let to_boundary =
                         dataflash::PAGE_SIZE - (at as usize & (dataflash::PAGE_SIZE - 1));
                     let chunk = core::cmp::min(out.len() - read, to_boundary);
-                    dataflash::read_addr(dataflash::CMD_READ, at);
+                    dataflash::read_addr(dataflash::CMD_READ, at)?;
                     for byte in &mut out[read..read + chunk] {
-                        *byte = dataflash::read_byte();
+                        *byte = dataflash::read_byte()?;
                     }
-                    dataflash::end();
+                    dataflash::end()?;
                     read += chunk;
                 }
-            });
+                Ok(())
+            })
         }
-        Ok(())
     }
 
     #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
@@ -1063,9 +1178,7 @@ impl crate::storage::FlashRegion for Ch583DataFlash {
         let target = dataflash::engine_addr(aligned);
         unsafe {
             dataflash::unlocked(|| {
-                dataflash::run_checked(|| {
-                    dataflash::addr(dataflash::CMD_ERASE_SECTOR, target);
-                })
+                dataflash::run_checked(|| dataflash::addr(dataflash::CMD_ERASE_SECTOR, target))
             })
         }
     }
@@ -1093,10 +1206,11 @@ impl crate::storage::FlashRegion for Ch583DataFlash {
                     let chunk = core::cmp::min(data.len() - written, to_boundary);
                     let slice = &data[written..written + chunk];
                     dataflash::run_checked(|| {
-                        dataflash::addr(dataflash::CMD_PROGRAM, at);
+                        dataflash::addr(dataflash::CMD_PROGRAM, at)?;
                         for &byte in slice {
-                            dataflash::out(byte);
+                            dataflash::out(byte)?;
                         }
+                        Ok(())
                     })?;
                     written += chunk;
                 }

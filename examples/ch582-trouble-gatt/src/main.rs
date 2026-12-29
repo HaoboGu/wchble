@@ -7,6 +7,12 @@
 #![no_std]
 #![no_main]
 
+// Registers the low-stack P-256 ECDH driver with embassy-crypto.
+#[cfg(feature = "secure")]
+extern crate p256_min as _;
+// Registers the CH582 AES-128 ECB/CMAC drivers with embassy-crypto.
+#[cfg(feature = "secure")]
+use ch582_trouble_gatt as _;
 use ch5xx_hal as hal;
 use core::cell::Cell;
 use core::future::Future;
@@ -39,15 +45,12 @@ use wchble::rf::{new_radio_with_dma, LinkRadio, PhyMode, Radio, Response};
 #[cfg(feature = "secure")]
 use wchble::storage::bond::{decode_bonds, encode_bonds, PersistedBond, MAX_BONDS, MAX_PAYLOAD};
 #[cfg(feature = "secure")]
-use wchble::storage::DualCopyStore;
+use wchble::storage::{DualCopyStore, LoadOutcome};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use {panic_halt as _, portable_atomic as _};
 
 #[cfg(feature = "secure")]
 mod bond;
-#[cfg(feature = "secure")]
-#[allow(dead_code)]
-mod client_att;
 mod host;
 #[cfg(feature = "privacy")]
 mod privacy;
@@ -56,14 +59,12 @@ mod rng;
 mod time_driver;
 
 #[cfg(feature = "secure")]
-use embassy_crypto_rustcrypto as _;
-
-#[cfg(feature = "secure")]
 type BondStore = DualCopyStore<Ch583DataFlash>;
 #[cfg(not(feature = "secure"))]
 type BondStore = ();
 
-// Software AES-128 for LL CCM: the CH582/CH583 AES block is not verified.
+// Software AES-128 for LL CCM: the RF hot path keeps using software AES.
+// Host SMP AES-128 goes through the CH583 hardware driver in lib.rs.
 type Session = link::Session<Aes128>;
 // LESC key agreement nests several P-256 frames under the connection loop,
 // so the session lives in static storage instead of the connection frame.
@@ -117,6 +118,7 @@ const LOCAL_FEATURES: [u8; 8] = feature_bits(&[
     FEATURE_LE_2M_PHY,
     FEATURE_LE_CSA2,
 ]);
+
 #[cfg(not(feature = "secure"))]
 const LOCAL_FEATURES: [u8; 8] = feature_bits(&[
     FEATURE_LE_DATA_LENGTH_EXTENSION,
@@ -303,7 +305,6 @@ fn stop(radio: &mut Ch583Radio, clock: &Clock, led: &mut StatusLed<'_>) {
 
 struct Stores {
     bonds: BondStore,
-    att: BondStore,
 }
 
 struct Extra<'a, F: Future> {
@@ -422,12 +423,7 @@ impl<F: Future> LinkExtras for Extra<'_, F> {
 
     fn idle_gap(&mut self, soft: &mut SoftRunner, deadline: u32, until: u32) {
         if self.poll_app_in_gap.get() {
-            flush_bonds(
-                &mut self.stores.bonds,
-                &mut self.stores.att,
-                self.clock,
-                Some(deadline),
-            );
+            flush_bonds(&mut self.stores.bonds, self.clock, Some(deadline));
             idle(soft, self.app.as_mut(), self.app_stats, self.clock, until);
         } else {
             self.idle_until.set(Some((deadline, until)));
@@ -439,12 +435,7 @@ impl<F: Future> LinkExtras for Extra<'_, F> {
         privacy::snapshot(soft);
         #[cfg(not(feature = "privacy"))]
         let _ = soft;
-        flush_bonds(
-            &mut self.stores.bonds,
-            &mut self.stores.att,
-            self.clock,
-            None,
-        );
+        flush_bonds(&mut self.stores.bonds, self.clock, None);
     }
 
     fn on_disconnect_request(&mut self, reason: u8) {
@@ -521,10 +512,10 @@ fn host_snapshot(stats: &host::HostStats) {
 
 #[cfg(feature = "secure")]
 fn save_guard_us() -> u32 {
-    // CH582/CH583 sector erase is 16 ms typical and 30 ms maximum, so a save
-    // inside a connection gap waits for a window that covers that bound.
+    // CH582/CH583 DataFlash sector erase plus page program takes ~52-55 ms on
+    // hardware, so a save inside a connection gap waits for at least 60 ms.
     let observed = bond::value(bond::STAT_MAX_SAVE_US) + 2_000;
-    observed.max(32_000)
+    observed.max(60_000)
 }
 
 #[cfg(feature = "secure")]
@@ -552,54 +543,33 @@ fn persist_irk(store: &mut BondStore, irk: &[u8; 16], bonds: &[PersistedBond]) -
 }
 
 #[cfg(not(feature = "secure"))]
-fn flush_bonds(_: &mut BondStore, _: &mut BondStore, _: &Clock, _: Option<u32>) {}
+fn flush_bonds(_: &mut BondStore, _: &Clock, _: Option<u32>) {}
 
 #[cfg(feature = "secure")]
-fn flush_bonds(
-    store: &mut BondStore,
-    att_store: &mut BondStore,
-    clock: &Clock,
-    deadline: Option<u32>,
-) {
+fn flush_bonds(store: &mut BondStore, clock: &Clock, deadline: Option<u32>) {
     let signals = bond::signals();
-    let att_signals = client_att::signals();
-    if signals.writes_blocked.get() || signals.wipe_pending_restart.get() {
+    // A completed WIPE is terminal until the next reset. Every subsequent
+    // clear, erase, fault injection, or save is suppressed.
+    if signals.wipe_pending_restart.get() {
+        return;
+    }
+    // Corrupt, foreign, or unreadable flash blocks every write for this boot,
+    // including the lab control commands and fault injection. This keeps a
+    // stale or untrusted record from being resurrected or silently overwritten.
+    if signals.writes_blocked.get() {
         if signals.take_pending().is_some() {
             bond::bump(bond::STAT_BLOCKED_SAVES);
         }
-        att_signals.discard_pending();
+        signals.delete.set(false);
+        signals.wipe.set(false);
+        signals.fault.set(false);
+        return;
     }
     if let Some(deadline) = deadline {
         if reached(clock.now_us().wrapping_add(save_guard_us()), deadline) {
             bond::bump(bond::STAT_DEFERRED);
             return;
         }
-    }
-    if att_signals.wipe.take() {
-        att_signals.discard_pending();
-        let started = clock.now_us();
-        match att_store.erase_all() {
-            Ok(()) => client_att::bump(client_att::STAT_SAVE_OK),
-            Err(_) => {
-                client_att::bump(client_att::STAT_SAVE_FAIL);
-                client_att::set(client_att::STAT_LAST_ERROR, 1);
-            }
-        }
-        record_save_time(clock, started);
-        return;
-    }
-    if att_signals.delete.take() {
-        att_signals.discard_pending();
-        let started = clock.now_us();
-        match att_store.clear() {
-            Ok(()) => client_att::bump(client_att::STAT_SAVE_OK),
-            Err(_) => {
-                client_att::bump(client_att::STAT_SAVE_FAIL);
-                client_att::set(client_att::STAT_LAST_ERROR, 2);
-            }
-        }
-        record_save_time(clock, started);
-        return;
     }
     if signals.wipe.take() {
         signals.discard_pending();
@@ -608,6 +578,7 @@ fn flush_bonds(
         match store.erase_all() {
             Ok(()) => {
                 bond::bump(bond::STAT_CLEAR_OK);
+                signals.wipe_succeeded();
                 signals.wipe_pending_restart.set(true);
                 bond::set_local_irk(&[0; 16]);
                 #[cfg(feature = "privacy")]
@@ -616,10 +587,12 @@ fn flush_bonds(
             Err(_) => {
                 bond::bump(bond::STAT_CLEAR_FAIL);
                 bond::set(bond::STAT_LAST_ERROR, 1);
+                if !signals.retry_wipe() {
+                    bond::set(bond::STAT_LAST_ERROR, 7);
+                }
             }
         }
         record_save_time(clock, started);
-        att_signals.wipe.set(true);
         return;
     }
     if signals.delete.take() {
@@ -627,14 +600,19 @@ fn flush_bonds(
         let started = clock.now_us();
         bond::bump(bond::STAT_CLEAR_REQUESTS);
         match store.clear() {
-            Ok(()) => bond::bump(bond::STAT_CLEAR_OK),
+            Ok(()) => {
+                bond::bump(bond::STAT_CLEAR_OK);
+                signals.delete_succeeded();
+            }
             Err(_) => {
                 bond::bump(bond::STAT_CLEAR_FAIL);
                 bond::set(bond::STAT_LAST_ERROR, 1);
+                if !signals.retry_delete() {
+                    bond::set(bond::STAT_LAST_ERROR, 7);
+                }
             }
         }
         record_save_time(clock, started);
-        att_signals.delete.set(true);
         return;
     }
     if signals.fault.take() {
@@ -686,6 +664,7 @@ fn flush_bonds(
         match store.save(&payload[..len]) {
             Ok(()) => {
                 bond::bump(bond::STAT_SAVE_OK);
+                signals.save_succeeded();
                 if deadline.is_none() {
                     bond::bump(bond::STAT_SAVE_ON_DISCONNECT);
                 }
@@ -693,46 +672,13 @@ fn flush_bonds(
             Err(_) => {
                 bond::bump(bond::STAT_SAVE_FAIL);
                 bond::set(bond::STAT_LAST_ERROR, 3);
+                if !signals.retry_pending(snapshot) {
+                    bond::set(bond::STAT_LAST_ERROR, 7);
+                }
             }
         }
         record_save_time(clock, started);
-        return;
     }
-    let Some(snapshot) = att_signals.take_pending() else {
-        return;
-    };
-    let mut records = [client_att::ClientAttRecord::empty(); client_att::MAX_CLIENT_ATT];
-    let mut count = 0usize;
-    for record in &snapshot {
-        if count == client_att::MAX_CLIENT_ATT {
-            break;
-        }
-        records[count] = *record;
-        count += 1;
-    }
-    let mut payload = [0u8; client_att::MAX_PAYLOAD];
-    let len = match client_att::encode_client_att(
-        &bond::local_identity(),
-        &records[..count],
-        &mut payload,
-    ) {
-        Ok(len) => len,
-        Err(_) => {
-            client_att::bump(client_att::STAT_SAVE_FAIL);
-            client_att::set(client_att::STAT_LAST_ERROR, 3);
-            return;
-        }
-    };
-    client_att::bump(client_att::STAT_SAVE_ATTEMPTS);
-    let started = clock.now_us();
-    match att_store.save(&payload[..len]) {
-        Ok(()) => client_att::bump(client_att::STAT_SAVE_OK),
-        Err(_) => {
-            client_att::bump(client_att::STAT_SAVE_FAIL);
-            client_att::set(client_att::STAT_LAST_ERROR, 4);
-        }
-    }
-    record_save_time(clock, started);
 }
 
 #[inline(never)]
@@ -1104,7 +1050,7 @@ fn advertise_on_channel<F: Future>(
                     u32::from_le_bytes(params.channel_map[..4].try_into().unwrap()),
                 );
                 put(48, u32::from(params.channel_map[4]));
-                let conn = PeripheralConnection::new(params, packet.end, false);
+                let conn = PeripheralConnection::new(params, packet.end, soft.ll.adv.chsel);
                 put(49, conn.event_start_us());
                 put(50, u32::from(params.win_size) * 1250);
                 put(53, u32::from(conn.channel()));
@@ -1171,7 +1117,7 @@ fn advertise<F: Future>(
                 RadioRequest::Disconnect { reason } => diag_disconnect(reason),
             }
         }
-        flush_bonds(&mut stores.bonds, &mut stores.att, clock, None);
+        flush_bonds(&mut stores.bonds, clock, None);
         #[cfg(feature = "privacy")]
         {
             bond::signals().rl_ready.set(
@@ -1305,115 +1251,92 @@ fn seed_entropy(adc_peri: hal::Peri<'_, hal::peripherals::ADC>, soft: &mut SoftR
     true
 }
 
-/// Load persisted bonds and client-ATT state, and under `privacy` the local IRK.
+/// Load persisted bonds and, under `privacy`, the local IRK.
 #[cfg(feature = "secure")]
 #[inline(never)]
-fn load_stores(
-    store: &mut BondStore,
-    att_store: &mut BondStore,
-    clock: &Clock,
-) -> Option<[u8; 16]> {
+fn load_stores(store: &mut BondStore, clock: &Clock) -> Option<[u8; 16]> {
     #[allow(unused_mut, unused_variables)]
     let mut privacy_irk: Option<[u8; 16]> = None;
-    #[cfg(feature = "secure")]
-    {
-        bond::set(0, bond::BOND_MAGIC);
-        bond::set(1, 1);
-        client_att::set(client_att::STAT_MAGIC, client_att::CATT_MAGIC);
-        client_att::set(client_att::STAT_VERSION, client_att::CATT_VERSION);
-        let mut boot_bonds = [PersistedBond::empty(); MAX_BONDS];
-        let mut local_irk = [0u8; 16];
-        let mut payload = [0u8; MAX_PAYLOAD];
-        let read_started = clock.now_us();
-        match store.load(&mut payload) {
-            Ok(Some(len)) => {
-                match decode_bonds(&payload[..len], &bond::local_identity(), &mut boot_bonds) {
-                    Ok(Some(decoded)) => {
-                        local_irk = decoded.local_irk;
-                        bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_VALID);
-                        bond::set(bond::STAT_RECORDS_LOADED, decoded.bonds.len() as u32);
-                        bond::set(
-                            bond::STAT_WINNER_SLOT,
-                            store.active_slot().unwrap_or(0) as u32,
-                        );
-                        bond::set(bond::STAT_WINNER_SEQ, store.seq());
-                        bond::set_boot_bonds(decoded.bonds);
-                    }
-                    Ok(None) => {
-                        bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_FOREIGN);
-                        bond::bump(bond::STAT_IDENTITY_MISMATCH);
-                    }
-                    Err(_) => bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_CORRUPT),
-                }
-            }
-            Ok(None) => bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_NONE),
-            Err(_) => {
-                bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_IO);
-                bond::set(bond::STAT_LAST_ERROR, 4);
-            }
-        }
-        let mut boot_att = [client_att::ClientAttRecord::empty(); client_att::MAX_CLIENT_ATT];
-        let mut att_payload = [0u8; client_att::MAX_PAYLOAD];
-        match att_store.load(&mut att_payload) {
-            Ok(Some(len)) => match client_att::decode_client_att(
-                &att_payload[..len],
-                &bond::local_identity(),
-                &mut boot_att,
-            ) {
-                Ok(Some(count)) => {
-                    client_att::set(client_att::STAT_LOAD_RESULT, client_att::LOAD_VALID);
-                    client_att::set(client_att::STAT_RECORDS_LOADED, count as u32);
-                    client_att::set_boot_records(&boot_att[..count]);
+    bond::set(0, bond::BOND_MAGIC);
+    bond::set(1, 1);
+    let mut boot_bonds = [PersistedBond::empty(); MAX_BONDS];
+    let mut local_irk = [0u8; 16];
+    let mut payload = [0u8; MAX_PAYLOAD];
+    let read_started = clock.now_us();
+    match store.load_checked(&mut payload) {
+        Ok(LoadOutcome::Record(len)) => {
+            match decode_bonds(&payload[..len], &bond::local_identity(), &mut boot_bonds) {
+                Ok(Some(decoded)) => {
+                    local_irk = decoded.local_irk;
+                    bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_VALID);
+                    bond::set(bond::STAT_RECORDS_LOADED, decoded.bonds.len() as u32);
+                    bond::set(
+                        bond::STAT_WINNER_SLOT,
+                        store.active_slot().unwrap_or(0) as u32,
+                    );
+                    bond::set(bond::STAT_WINNER_SEQ, store.seq());
+                    bond::set_boot_bonds(decoded.bonds);
                 }
                 Ok(None) => {
-                    client_att::set(client_att::STAT_LOAD_RESULT, client_att::LOAD_FOREIGN);
-                    client_att::bump(client_att::STAT_IDENTITY_MISMATCH);
+                    bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_FOREIGN);
+                    bond::bump(bond::STAT_IDENTITY_MISMATCH);
                 }
-                Err(_) => client_att::set(client_att::STAT_LOAD_RESULT, client_att::LOAD_CORRUPT),
-            },
-            Ok(None) => client_att::set(client_att::STAT_LOAD_RESULT, client_att::LOAD_NONE),
-            Err(_) => {
-                client_att::set(client_att::STAT_LOAD_RESULT, client_att::LOAD_IO);
-                client_att::set(client_att::STAT_LAST_ERROR, 5);
+                Err(_) => bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_CORRUPT),
             }
         }
-        bond::set(
-            bond::STAT_BOOT_READ_US,
-            clock.now_us().wrapping_sub(read_started),
-        );
-        #[cfg(feature = "privacy")]
-        {
-            let load = bond::value(bond::STAT_LOAD_RESULT);
-            let records = bond::value(bond::STAT_RECORDS_LOADED);
-            if matches!(
-                load,
-                bond::LOAD_IO | bond::LOAD_CORRUPT | bond::LOAD_FOREIGN
-            ) {
-                bond::signals().writes_blocked.set(true);
-                privacy::set_flag(privacy::FLAG_WRITES_BLOCKED);
-                local_irk = [0; 16];
-            } else if load == bond::LOAD_VALID && local_irk != [0; 16] {
-                // Same identity key across the reboot.
-            } else {
-                if load == bond::LOAD_VALID && records > 0 {
-                    privacy::set_flag(privacy::FLAG_IRK_MISSING);
-                }
-                let mut fresh = [0u8; 16];
-                rng::fill(&mut fresh);
-                local_irk = fresh;
-                if !persist_irk(store, &local_irk, bond::boot_bonds()) {
-                    privacy::set_flag(privacy::FLAG_IRK_UNPERSISTED);
-                    local_irk = [0; 16];
-                    bond::set(bond::STAT_LAST_ERROR, 6);
-                }
-            }
-            bond::set_rl_expected(bond::boot_bonds());
-            if local_irk != [0; 16] {
-                privacy_irk = Some(local_irk);
-            }
+        Ok(LoadOutcome::Empty) => bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_NONE),
+        Ok(LoadOutcome::Untrusted) => {
+            bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_CORRUPT);
         }
-        bond::set_local_irk(&local_irk);
+        Err(_) => {
+            bond::set(bond::STAT_LOAD_RESULT, bond::LOAD_IO);
+            bond::set(bond::STAT_LAST_ERROR, 4);
+        }
     }
+    bond::set(
+        bond::STAT_BOOT_READ_US,
+        clock.now_us().wrapping_sub(read_started),
+    );
+    let load = bond::value(bond::STAT_LOAD_RESULT);
+    if matches!(
+        load,
+        bond::LOAD_IO | bond::LOAD_CORRUPT | bond::LOAD_FOREIGN
+    ) {
+        // Fail closed for the whole boot. No clear, erase, fault injection, or
+        // save is allowed until an explicit reboot after recovery.
+        bond::signals().writes_blocked.set(true);
+        #[cfg(feature = "privacy")]
+        privacy::set_flag(privacy::FLAG_WRITES_BLOCKED);
+        bond::set_local_irk(&[0; 16]);
+        return None;
+    }
+
+    bond::set_rl_expected(bond::boot_bonds());
+    #[cfg(feature = "privacy")]
+    {
+        let records = bond::value(bond::STAT_RECORDS_LOADED);
+        if load == bond::LOAD_VALID && local_irk != [0; 16] {
+            // Same identity key across the reboot.
+        } else {
+            if load == bond::LOAD_VALID && records > 0 {
+                privacy::set_flag(privacy::FLAG_IRK_MISSING);
+            }
+            let mut fresh = [0u8; 16];
+            rng::fill(&mut fresh);
+            local_irk = fresh;
+            if !persist_irk(store, &local_irk, bond::boot_bonds()) {
+                privacy::set_flag(privacy::FLAG_IRK_UNPERSISTED);
+                local_irk = [0; 16];
+                bond::set(bond::STAT_LAST_ERROR, 6);
+            }
+        }
+        if local_irk != [0; 16] {
+            privacy_irk = Some(local_irk);
+        }
+    }
+    #[cfg(not(feature = "privacy"))]
+    let _ = local_irk;
+    bond::set_local_irk(&local_irk);
     privacy_irk
 }
 
@@ -1424,6 +1347,8 @@ fn main() -> ! {
     unsafe {
         core::arch::asm!(
             "la {ptr}, _ebss",
+            "addi {ptr}, {ptr}, 3",
+            "andi {ptr}, {ptr}, -4",
             "li {mark}, 0x5aa55aa5",
             "2:",
             "bgeu {ptr}, sp, 3f",
@@ -1475,12 +1400,11 @@ fn main() -> ! {
     #[cfg(feature = "secure")]
     let mut stores = Stores {
         bonds: DualCopyStore::new(Ch583DataFlash, Ch583DataFlash::BOND_SLOTS),
-        att: DualCopyStore::new(Ch583DataFlash, Ch583DataFlash::CLIENT_ATT_SLOTS),
     };
     #[cfg(not(feature = "secure"))]
-    let mut stores = Stores { bonds: (), att: () };
+    let mut stores = Stores { bonds: () };
     #[cfg(feature = "secure")]
-    let privacy_irk = load_stores(&mut stores.bonds, &mut stores.att, &clock);
+    let privacy_irk = load_stores(&mut stores.bonds, &clock);
     #[cfg(not(feature = "secure"))]
     let privacy_irk = None;
     let stack = host::init(
@@ -1539,7 +1463,7 @@ fn run_radio(
         led,
     );
     stop(radio, clock, led);
-    flush_bonds(&mut stores.bonds, &mut stores.att, clock, None);
+    flush_bonds(&mut stores.bonds, clock, None);
     host_snapshot(&app_stats);
     #[cfg(feature = "privacy")]
     privacy::publish(soft);

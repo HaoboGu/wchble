@@ -13,8 +13,9 @@ SECTIONS
 }
 INSERT AFTER .highcode;
 
-/* Keep the SRAM gap above the measured LESC pairing peak. The verified
- * firmware used 15,380 bytes of its 17,192-byte gap, leaving 1,812 bytes.
- * Require at least 1 KiB beyond that peak. build.rs passes this script before
- * link.x, so LLD can resolve both symbols. */
-ASSERT(_stack_start - _ebss >= 16408, "CH582 trouble-gatt pairing stack margin below 1 KiB");
+/* Keep the SRAM gap above the measured LESC pairing peak. With p256-min and
+ * thin LTO, the verified secure+accept-control firmware used 12,064 bytes of
+ * its 15,303-byte gap, leaving 3,239 bytes. Require at least 14,500 bytes
+ * (~2.4 KiB above that peak). build.rs passes this script before link.x, so
+ * LLD can resolve both symbols. */
+ASSERT(_stack_start - _ebss >= 14500, "CH582 trouble-gatt SRAM stack gap below 14,500 B");
