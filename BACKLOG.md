@@ -63,9 +63,15 @@ that probe now maps to CH585.
   - **Stage 2 (PR #75):** `examples/ch582-dtm` (1M/2M),
     `examples/ch582-ext-adv`, and `examples/ch582-ext-scan` (`sync`) are
     dual-board verified on CH582 (1M and 2M secondary + periodic sync).
-  - **Stage 3A (PR #76):** `examples/ch582-central` is dual-board verified
-    against `ch582-trouble-gatt` (3/3 GATT read/write cycles, `TX_LATE=0`,
-    `SUPV=0`, `BACKPRESSURE=0`).
+  - **Stage 3A/3B (PR #76, PR #78, PR #79):** `examples/ch582-central` (#76)
+    is dual-board verified against `ch582-trouble-gatt` (3/3 GATT read/write
+    cycles, `TX_LATE=0`, `SUPV=0`, `BACKPRESSURE=0`). `examples/ch582-hid-keyboard`
+    (#78) is board-verified against BlueZ (`0x1812` HID service discovery,
+    `20,611 B` stack gap unencrypted, `16,359 B` stack gap with `privacy`).
+    PR #79 adds `dual-link` and a 2-slot `CentralLink` control FIFO; concurrent
+    Trouble-Host 1P+1C / Central HOGP was measured at `16,329 B` static
+    `.data+.bss` + `>16,976 B` stack (`>33.3 KiB > 32 KiB` SRAM) and is gated
+    off as `SRAM-limited` on CH582.
   - **CH583M:** Shares the `ch583` backend and identical `LIBCH58xBLE.a`;
     separate CH583M board validation is deferred. Remaining CH582M gates are
     below.
@@ -192,10 +198,13 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   stack-gap floor. Need nRF Sniffer 1M/2M T_IFS calibration, a second peer
   type (Mac/Android), and a ≥30-minute long run. (Separate CH583M board
   validation is deferred; it shares the `ch583` backend.)
-- [ ] **CH582M Stage 3B (HID/HOGP and 1P+1C dual-role evaluation).** Single-link
-  Central GATT (`examples/ch582-central`, PR #76) is board-verified; Peripheral
-  HID and 1P+1C dual-role (requires decoupling `MAX_LINKS = 2` from
-  `small-ram` on 32 KiB SRAM) remain open.
+- [x] **CH582M Stage 3B (Peripheral HID & 1P+1C/HOGP evaluation).** Peripheral
+  HID (`examples/ch582-hid-keyboard`, PR #78) is board-verified against BlueZ
+  (`16,359 B` stack gap with `privacy`, `20,611 B` unencrypted). `dual-link`
+  and 2-slot `CentralLink` control FIFO landed in PR #79; concurrent
+  Trouble-Host 1P+1C / Central HOGP was measured at `>33.3 KiB` total RAM
+  (`16,329 B` `.data+.bss` + `>16,976 B` stack) and is gated off as
+  `SRAM-limited` on CH582's 32 KiB SRAM.
 
 ### CH573 (paused)
 
