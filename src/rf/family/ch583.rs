@@ -370,8 +370,7 @@ impl Ch583Radio {
         if !self.initialized {
             return Err(Error::InvalidState);
         }
-        if !matches!(phy, PhyMode::Rate1m | PhyMode::Rate2m) || self.whiten_disabled || self.encrypt
-        {
+        if !matches!(phy, PhyMode::Rate1m | PhyMode::Rate2m) || self.encrypt {
             return Err(Error::Unsupported);
         }
         Ok(())
@@ -389,8 +388,13 @@ impl Ch583Radio {
     }
 
     /// Value written into `BB+0` under [`RFCTRL_MODE_MASK`] (`0xf07f`).
-    const fn rfctrl_value(phy: PhyMode, channel: Channel) -> u32 {
-        Self::phy_bits(phy) | (channel as u32 & rfctrl::CH_MASK)
+    const fn rfctrl_value(phy: PhyMode, channel: Channel, whiten_disabled: bool) -> u32 {
+        let whiten = if whiten_disabled {
+            rfctrl::WHITEN_OFF
+        } else {
+            0
+        };
+        Self::phy_bits(phy) | whiten | (channel as u32 & rfctrl::CH_MASK)
     }
 
     unsafe fn configure_phy(&self, phy: PhyMode) {
@@ -399,7 +403,7 @@ impl Ch583Radio {
             BB_BASE,
             bb::RFCTRL,
             RFCTRL_MODE_MASK,
-            Self::rfctrl_value(phy, self.channel),
+            Self::rfctrl_value(phy, self.channel, self.whiten_disabled),
         );
         regs::write(BB_BASE, bb::ACCESSADDR, self.access);
         regs::write(BB_BASE, bb::CRCINIT, self.crc_init);
@@ -1264,8 +1268,8 @@ mod tests {
         );
 
         radio.set_whiten_disabled(true);
-        assert_eq!(radio.check_mode(PhyMode::Rate1m), Err(Error::Unsupported));
-        assert_eq!(radio.check_mode(PhyMode::Rate2m), Err(Error::Unsupported));
+        assert_eq!(radio.check_mode(PhyMode::Rate1m), Ok(()));
+        assert_eq!(radio.check_mode(PhyMode::Rate2m), Ok(()));
         radio.set_whiten_disabled(false);
 
         radio.set_encrypt(true);
@@ -1278,24 +1282,34 @@ mod tests {
         assert_eq!(RFCTRL_MODE_MASK, 0xf07f);
         assert_eq!(Ch583Radio::phy_bits(PhyMode::Rate1m), rfctrl::PHY_1M);
         assert_eq!(Ch583Radio::phy_bits(PhyMode::Rate2m), rfctrl::PHY_2M);
-        assert_eq!(Ch583Radio::rfctrl_value(PhyMode::Rate1m, 37), 0x1000 | 37);
-        assert_eq!(Ch583Radio::rfctrl_value(PhyMode::Rate2m, 12), 12);
+        assert_eq!(
+            Ch583Radio::rfctrl_value(PhyMode::Rate1m, 37, false),
+            0x1000 | 37
+        );
+        assert_eq!(Ch583Radio::rfctrl_value(PhyMode::Rate2m, 12, false), 12);
+        assert_eq!(
+            Ch583Radio::rfctrl_value(PhyMode::Rate2m, 19, true),
+            rfctrl::WHITEN_OFF | 19
+        );
 
         // Simulate BB+0 RMW transitioning 1M ch 37 -> 2M ch 12 -> 1M ch 39
         // while preserving upper init/TX bits and DIR bits.
         let base = 0x1080_0100u32;
-        let reg_1m = (base & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate1m, 37);
+        let reg_1m =
+            (base & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate1m, 37, false);
         assert_eq!(reg_1m & rfctrl::PHY_MASK, rfctrl::PHY_1M);
         assert_eq!(reg_1m & rfctrl::CH_MASK, 37);
         assert_eq!(reg_1m & !RFCTRL_MODE_MASK, base);
 
-        let reg_2m = (reg_1m & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate2m, 12);
+        let reg_2m =
+            (reg_1m & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate2m, 12, false);
         assert_eq!(reg_2m & rfctrl::PHY_MASK, rfctrl::PHY_2M);
         assert_eq!(reg_2m & rfctrl::CODING_MASK, 0);
         assert_eq!(reg_2m & rfctrl::CH_MASK, 12);
         assert_eq!(reg_2m & !RFCTRL_MODE_MASK, base);
 
-        let reg_back = (reg_2m & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate1m, 39);
+        let reg_back =
+            (reg_2m & !RFCTRL_MODE_MASK) | Ch583Radio::rfctrl_value(PhyMode::Rate1m, 39, false);
         assert_eq!(reg_back & rfctrl::PHY_MASK, rfctrl::PHY_1M);
         assert_eq!(reg_back & rfctrl::CH_MASK, 39);
     }
