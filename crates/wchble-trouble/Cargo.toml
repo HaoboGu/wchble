@@ -12,12 +12,18 @@ default = []
 time-driver = ["dep:critical-section", "dep:embassy-time-driver"]
 rng = ["dep:embassy-crypto", "wchble/controller"]
 aes-ch583 = ["dep:embassy-crypto", "wchble/ch583", "wchble/controller"]
+client-att = ["dep:embassy-sync", "dep:heapless", "dep:trouble-host", "trouble-host/gatt", "trouble-host/security"]
+hogp = ["dep:embassy-time", "dep:trouble-host", "trouble-host/central", "trouble-host/gatt", "wchble/hogp"]
 
 [dependencies]
 wchble = { path = "../..", default-features = false }
 critical-section = { version = "1", optional = true }
 embassy-time-driver = { version = "0.2", optional = true }
 embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+embassy-sync = { version = "0.8", default-features = false, optional = true }
+embassy-time = { version = "0.5", default-features = false, optional = true }
+heapless = { version = "0.9", optional = true }
+trouble-host = { path = "../../../trouble/host", default-features = false, optional = true }
 
 [dev-dependencies]
 critical-section = { version = "1", features = ["std"] }

@@ -47,7 +47,7 @@ type BondStore = ();
 #[cfg(feature = "secure")]
 mod bond;
 #[cfg(feature = "secure")]
-mod client_att;
+use wchble_trouble::client_att;
 #[cfg(feature = "secure")]
 mod flash;
 mod host;

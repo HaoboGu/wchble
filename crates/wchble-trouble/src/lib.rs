@@ -16,3 +16,9 @@ pub mod rng;
 
 #[cfg(feature = "aes-ch583")]
 pub mod aes_crypto;
+
+#[cfg(feature = "client-att")]
+pub mod client_att;
+
+#[cfg(feature = "hogp")]
+pub mod hogp;

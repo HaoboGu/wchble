@@ -18,6 +18,7 @@ secure = [
     "dep:wchble-trouble",
     "wchble-trouble/time-driver",
     "wchble-trouble/rng",
+    "wchble-trouble/client-att",
 ]
 # S3 acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
 # and never part of a product image: it lets any peer in range erase bonds.
@@ -48,7 +49,7 @@ conn-params-30 = []
 conn-params-48 = []
 # Phase 1 D1: HOGP central against a real HID device. Reuses the CP image's
 # dual-role Host and RF loop; `privacy` supplies LESC and bonding.
-hogp = ["cp", "privacy", "wchble/hogp"]
+hogp = ["cp", "privacy", "wchble/hogp", "wchble-trouble/hogp"]
 # X1b-2: advertise LE 2M PHY and request it from the Host after connect.
 x1b-2m = []
 # X1b-3 peer-initiated acceptance: the phone sends LE Set PHY, so the Host

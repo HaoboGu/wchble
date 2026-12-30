@@ -49,7 +49,7 @@ use {panic_halt as _, portable_atomic as _};
 #[cfg(feature = "secure")]
 mod bond;
 #[cfg(feature = "secure")]
-mod client_att;
+use wchble_trouble::client_att;
 mod host;
 #[cfg(feature = "privacy")]
 mod privacy;
