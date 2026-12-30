@@ -397,7 +397,7 @@ impl Ch583Radio {
         Self::phy_bits(phy) | whiten | (channel as u32 & rfctrl::CH_MASK)
     }
 
-    unsafe fn configure_phy(&self, phy: PhyMode) {
+    unsafe fn configure_tx_phy(&self, phy: PhyMode) {
         rf_w(RF11, rf_r(RF11) & !2);
         regs::rmw(
             BB_BASE,
@@ -407,6 +407,11 @@ impl Ch583Radio {
         );
         regs::write(BB_BASE, bb::ACCESSADDR, self.access);
         regs::write(BB_BASE, bb::CRCINIT, self.crc_init);
+        regs::rmw(LLE_BASE, lle::CRC_AA_CFG, 1, 0);
+    }
+
+    unsafe fn configure_rx_phy(&self, phy: PhyMode) {
+        self.configure_tx_phy(phy);
         // 1M and 2M share the same demodulator register group on CH582/CH583
         // (matches ch32fun iSLER and CH32V208's 1M/2M table).
         regs::write(BB_BASE, bb::RXCFG10, 0x0037_22d0);
@@ -415,7 +420,6 @@ impl Ch583Radio {
         regs::write(BB_BASE, bb::RXCFG20, 0x0009_0083);
         regs::write(BB_BASE, bb::RXCFG24, 0x0100_6310);
         regs::write(BB_BASE, bb::RXCFG28, 0x28be);
-        regs::rmw(LLE_BASE, lle::CRC_AA_CFG, 1, 0);
     }
 
     fn request_idle(&self) {
@@ -616,7 +620,7 @@ impl Radio for Ch583Radio {
         }
 
         self.scratch[..frame.len()].copy_from_slice(frame);
-        self.configure_phy(self.phy_tx);
+        self.configure_tx_phy(self.phy_tx);
         regs::write(LLE_BASE, lle::IRQSTAT, lle583_irq::TRANSFER);
         regs::write(LLE_BASE, lle::TXBUFPTR, self.scratch.as_mut_ptr() as u32);
         set_mode(DEVMODE_TX);
@@ -679,7 +683,7 @@ impl Radio for Ch583Radio {
         }
         self.rx_destination = Some(rxbuf.as_mut_ptr());
         self.isr.rx_crc_ok = false;
-        self.configure_phy(self.phy_rx);
+        self.configure_rx_phy(self.phy_rx);
         regs::write(LLE_BASE, lle::IRQSTAT, lle583_irq::TRANSFER);
         regs::write(LLE_BASE, lle::RXBUFPTR, self.scratch.as_mut_ptr() as u32);
         regs::write(LLE_BASE, lle583::TMR2, window_half_us);
@@ -701,10 +705,10 @@ impl Radio for Ch583Radio {
 impl LinkRadio for Ch583Radio {
     fn response_lead_us(&self) -> u32 {
         // On CH582M at 1M, a 120 µs command delay measured 156 µs from the end
-        // of SCAN_REQ to the start of SCAN_RSP. Allow for RX/TX latency.
-        // Kept as the safe default for 2M; tune on hardware if sniffer T_IFS
-        // shows a different 2M turnaround offset.
-        114
+        // of SCAN_REQ to the start of SCAN_RSP. With RX frame copy deferred
+        // out of `rx_state()` to `finish_rx()`, `packet.end` no longer lags by
+        // the DMA copy, so 120 µs targets 150 µs T_IFS.
+        120
     }
 
     fn rx_done_lag_us(&self, _air_len: u8) -> u32 {
@@ -727,9 +731,13 @@ impl LinkRadio for Ch583Radio {
         let status = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
         let done = status & lle583_irq::RX_DONE != 0;
         if done {
-            if let Some(destination) = self.rx_destination {
-                self.copy_rx_frame(destination);
-            }
+            dma_fence();
+            let len = 2 + usize::from(self.scratch[1]);
+            self.isr.rx_crc_ok = self
+                .scratch
+                .get(len + 3)
+                .is_some_and(|b| b & RX_CRC_ERROR == 0);
+            self.isr.last_rx_len = self.scratch[1];
         }
         let bb_status = unsafe { regs::read(BB_BASE, bb::IRQSTAT) };
         RxState {
@@ -746,18 +754,82 @@ impl LinkRadio for Ch583Radio {
         }
     }
 
+    fn finish_rx<T: InstantUs>(&mut self, clock: &T, _for_response: bool) -> bool {
+        if let Some(destination) = self.rx_destination.take() {
+            self.copy_rx_frame(destination);
+        }
+        self.stop(clock)
+    }
+
     fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
         Ch583Radio::stop(self, clock)
     }
 
+    #[cfg_attr(target_arch = "riscv32", link_section = ".highcode")]
     unsafe fn respond<T: InstantUs>(
         &mut self,
         clock: &T,
         frame: &[u8],
         start: u32,
     ) -> Result<Response> {
-        // CH583's basic TX path requires a nonzero completion timeout.
-        unsafe { self.tx_basic(clock, frame, 10_000, Some(start)) }.map(|()| Response::Completed)
+        self.check_mode(self.phy_tx)?;
+        if !tx_frame_valid(frame) {
+            return Err(Error::InvalidState);
+        }
+        if unsafe { regs::read(LLE_BASE, lle::CMD) } & lle583::ACTIVE != 0
+            && !Ch583Radio::stop(self, clock)
+        {
+            return Err(Error::Busy);
+        }
+        let tx_ptr = if (frame.as_ptr() as usize) & 3 == 0 {
+            frame.as_ptr() as u32
+        } else {
+            self.scratch[..frame.len()].copy_from_slice(frame);
+            self.scratch.as_mut_ptr() as u32
+        };
+        if self.phy_tx != self.phy_rx {
+            unsafe { self.configure_tx_phy(self.phy_tx) };
+        }
+        unsafe {
+            regs::write(LLE_BASE, lle::IRQSTAT, lle583_irq::TRANSFER);
+            regs::write(LLE_BASE, lle::TXBUFPTR, tx_ptr);
+            set_mode(DEVMODE_TX);
+        }
+        loop {
+            let elapsed = clock.now_us().wrapping_sub(start) as i32;
+            if elapsed >= 0 {
+                if elapsed > 10 {
+                    self.shut();
+                    return Err(Error::Late);
+                }
+                break;
+            }
+        }
+        let started = clock.now_us();
+        dma_fence();
+        unsafe {
+            regs::rmw(BB_BASE, bb::RFCTRL, 0, 0x0080_0000);
+            regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0);
+            regs::write(LLE_BASE, lle::CMD, lle583::TX);
+        }
+        loop {
+            let status = unsafe { regs::read(LLE_BASE, lle::IRQSTAT) };
+            if status & lle583_irq::TX_DONE != 0 {
+                unsafe { regs::write(LLE_BASE, lle::IRQSTAT, lle583_irq::TX_DONE) };
+                if !Ch583Radio::stop(self, clock) {
+                    return Err(Error::Busy);
+                }
+                self.isr.dispatch(RfEvent::TxDone, status);
+                return Ok(Response::Completed);
+            }
+            if clock.now_us().wrapping_sub(started) >= 10_000 {
+                return Err(if Ch583Radio::stop(self, clock) {
+                    Error::Timeout
+                } else {
+                    Error::Busy
+                });
+            }
+        }
     }
 }
 

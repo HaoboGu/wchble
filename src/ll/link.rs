@@ -579,11 +579,27 @@ struct RemoteTerminate {
     rx_header: u8,
 }
 
+#[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+fn pop_control_slot(
+    head: &mut Option<ControlPdu>,
+    next: &mut Option<ControlPdu>,
+) -> Option<ControlPdu> {
+    let pdu = head.take();
+    if pdu.is_some() {
+        *head = next.take();
+    }
+    pdu
+}
+
 pub struct Session<E: AesEngine> {
     conn: PeripheralConnection,
     link: LinkSequence,
     control: ControlState,
     pending_control: Option<ControlPdu>,
+    /// Second FIFO slot for `pending_control` so back-to-back LLID=3 PDUs
+    /// do not trigger `RxStatus::Backpressure`.
+    #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+    pending_control_next: Option<ControlPdu>,
     /// Control PDU held back while an encryption start owns the link.
     deferred_control_tx: Option<ControlPdu>,
     /// Same-event reply captured from `LinkHost::acl_reply`.
@@ -674,6 +690,8 @@ impl<E: AesEngine> Session<E> {
             link: LinkSequence::new(),
             control,
             pending_control: None,
+            #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+            pending_control_next: None,
             deferred_control_tx: None,
             pending_acl_reply: None,
             acl_tag: None,
@@ -927,6 +945,43 @@ impl<E: AesEngine> Session<E> {
     }
 
     /// True while no encryption exchange or queued PDU owns the link.
+    fn has_control_room(&self) -> bool {
+        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+        {
+            self.pending_control.is_none() || self.pending_control_next.is_none()
+        }
+        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        {
+            self.pending_control.is_none()
+        }
+    }
+
+    fn push_control(&mut self, pdu: ControlPdu) {
+        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+        if self.pending_control.is_none() {
+            self.pending_control = Some(pdu);
+        } else {
+            debug_assert!(self.pending_control_next.is_none());
+            self.pending_control_next = Some(pdu);
+        }
+        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        {
+            debug_assert!(self.pending_control.is_none());
+            self.pending_control = Some(pdu);
+        }
+    }
+
+    fn pop_control(&mut self) -> Option<ControlPdu> {
+        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+        {
+            pop_control_slot(&mut self.pending_control, &mut self.pending_control_next)
+        }
+        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        {
+            self.pending_control.take()
+        }
+    }
+
     fn encryption_idle(&self) -> bool {
         matches!(self.start.stage(), StartStage::Idle | StartStage::Active)
             // An accepted LL_ENC_REQ is parsed only on the next step; until
@@ -1518,6 +1573,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             break;
         }
         note_rx_pdu(s, payload.len());
+
         // After our plaintext LL_START_ENC_REQ, the Central's next non-empty
         // PDU is its encrypted LL_START_ENC_RSP; empty PDUs stay plaintext.
         let ciphertext = s.rx_encrypted && !(llid == 1 && payload.is_empty());
@@ -1540,7 +1596,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 1 if payload.is_empty() => true,
                 1 | 2 => s.pending_acl_reply.is_none() && host.can_receive_acl(llid, payload.len()),
                 3 => {
-                    s.pending_control.is_none()
+                    s.has_control_room()
                         && s.terminate_requested.is_none()
                         && s.update_report.is_none()
                 }
@@ -1652,7 +1708,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                                 if pdu.as_bytes().first() == Some(&0x15) {
                                                     s.length_rsp_tx += 1;
                                                 }
-                                                s.pending_control = Some(pdu);
+                                                s.push_control(pdu);
                                             }
                                             ControlAction::Terminate(reason) => {
                                                 // A closing link must not send
@@ -1773,7 +1829,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 // this window until the Central's encrypted response.
             } else if s.enc_rsp_queued {
                 // The prebuilt LL_ENC_RSP owns this event.
-                let pdu = s.pending_control.take().unwrap();
+                let pdu = s.pop_control().unwrap();
                 s.link.queue(3, pdu.as_bytes()).unwrap();
                 s.enc_rsp_queued = false;
                 s.enc_rsp_sent = true;
@@ -1806,7 +1862,16 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             } else if s.enc_rsp_at != 0 {
                 // LL_ENC_REQ was accepted; only the empty acknowledgement may
                 // share this window until LL_ENC_RSP is queued.
-            } else if let Some(pdu) = s.pending_control.take() {
+            } else if let Some(pdu) = {
+                #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+                {
+                    pop_control_slot(&mut s.pending_control, &mut s.pending_control_next)
+                }
+                #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+                {
+                    s.pending_control.take()
+                }
+            } {
                 // Ordinary control replies wait for the encryption procedure
                 // to finish; only Empty/TERMINATE PDUs may share that window.
                 s.link.queue(3, pdu.as_bytes()).unwrap();
@@ -2088,7 +2153,7 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
     now: u32,
 ) -> Option<u8> {
     // Never displace a reply the encryption procedure already owns.
-    if s.pending_control.is_some() {
+    if !s.has_control_room() || !s.encryption_idle() {
         return None;
     }
     if s.deferred_control.len == 0 {
@@ -2110,7 +2175,7 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
                     if pdu.as_bytes().first() == Some(&0x15) {
                         s.length_rsp_tx += 1;
                     }
-                    s.pending_control = Some(pdu);
+                    s.push_control(pdu);
                 }
                 ControlAction::Terminate(reason) => return Some(reason),
                 ControlAction::None => {}
@@ -2303,7 +2368,16 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
             s.terminate_frozen = true;
             host.terminate_committed();
             Some((enc.encrypt(3, &[2, reason], &mut out), Some(reason)))
-        } else if let Some(pdu) = s.pending_control.take() {
+        } else if let Some(pdu) = {
+            #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+            {
+                pop_control_slot(&mut s.pending_control, &mut s.pending_control_next)
+            }
+            #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+            {
+                s.pending_control.take()
+            }
+        } {
             Some((enc.encrypt(3, pdu.as_bytes(), &mut out), None))
         } else {
             None
@@ -2475,7 +2549,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                             if pdu.as_bytes().first() == Some(&0x15) {
                                 s.length_rsp_tx += 1;
                             }
-                            s.pending_control = Some(pdu);
+                            s.push_control(pdu);
                         }
                         ControlAction::Terminate(reason) => {
                             // Mirror the plaintext path. The peer stops after
@@ -2735,7 +2809,7 @@ unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Instan
         // LL_ENC_RSP owns the slot; an unsent control reply waits for the
         // procedure to end instead of being overwritten here.
         if s.deferred_control_tx.is_none() {
-            s.deferred_control_tx = s.pending_control.take();
+            s.deferred_control_tx = s.pop_control();
         }
         s.pending_control = Some(ControlPdu::new(&s.enc_rsp_payload));
         s.enc_rsp_queued = true;
