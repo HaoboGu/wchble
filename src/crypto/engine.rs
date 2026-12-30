@@ -33,13 +33,7 @@ pub trait AesEngine {
 }
 
 impl AesEngine for Aes128 {
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     fn encrypt_block(&mut self, block: &mut [u8; 16]) -> Result<(), AesEngineError> {
         Aes128::encrypt_block(self, block);
         Ok(())

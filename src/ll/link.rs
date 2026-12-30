@@ -579,7 +579,7 @@ struct RemoteTerminate {
     rx_header: u8,
 }
 
-#[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+#[cfg(control_fifo_2)]
 fn pop_control_slot(
     head: &mut Option<ControlPdu>,
     next: &mut Option<ControlPdu>,
@@ -598,7 +598,7 @@ pub struct Session<E: AesEngine> {
     pending_control: Option<ControlPdu>,
     /// Second FIFO slot for `pending_control` so back-to-back LLID=3 PDUs
     /// do not trigger `RxStatus::Backpressure`.
-    #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+    #[cfg(control_fifo_2)]
     pending_control_next: Option<ControlPdu>,
     /// Control PDU held back while an encryption start owns the link.
     deferred_control_tx: Option<ControlPdu>,
@@ -690,7 +690,7 @@ impl<E: AesEngine> Session<E> {
             link: LinkSequence::new(),
             control,
             pending_control: None,
-            #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+            #[cfg(control_fifo_2)]
             pending_control_next: None,
             deferred_control_tx: None,
             pending_acl_reply: None,
@@ -918,13 +918,7 @@ impl<E: AesEngine> Session<E> {
     }
 
     /// Copy negotiated DLE limits into the link, the RX window and the Host.
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     fn apply_data_length<H: LinkHost>(&mut self, host: &mut H) {
         let tx = self.control.data_length.tx_octets(self.enc_active);
         let rx = self.control.data_length.rx_octets(self.rx_encrypted);
@@ -946,25 +940,25 @@ impl<E: AesEngine> Session<E> {
 
     /// True while no encryption exchange or queued PDU owns the link.
     fn has_control_room(&self) -> bool {
-        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+        #[cfg(control_fifo_2)]
         {
             self.pending_control.is_none() || self.pending_control_next.is_none()
         }
-        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        #[cfg(not(control_fifo_2))]
         {
             self.pending_control.is_none()
         }
     }
 
     fn push_control(&mut self, pdu: ControlPdu) {
-        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+        #[cfg(control_fifo_2)]
         if self.pending_control.is_none() {
             self.pending_control = Some(pdu);
         } else {
             debug_assert!(self.pending_control_next.is_none());
             self.pending_control_next = Some(pdu);
         }
-        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        #[cfg(not(control_fifo_2))]
         {
             debug_assert!(self.pending_control.is_none());
             self.pending_control = Some(pdu);
@@ -972,11 +966,11 @@ impl<E: AesEngine> Session<E> {
     }
 
     fn pop_control(&mut self) -> Option<ControlPdu> {
-        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+        #[cfg(control_fifo_2)]
         {
             pop_control_slot(&mut self.pending_control, &mut self.pending_control_next)
         }
-        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        #[cfg(not(control_fifo_2))]
         {
             self.pending_control.take()
         }
@@ -1077,13 +1071,7 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
 
 // A peripheral exchange may leave the receiver active for an immediate
 // response. The caller then owns the stop and the DMA lifetime.
-#[cfg_attr(
-    all(
-        target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208")
-    ),
-    link_section = ".highcode"
-)]
+#[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
@@ -1219,13 +1207,7 @@ unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
 /// device resets. The radio must not be moved, reused or dropped in the
 /// meantime (an internal TX bounce may be the DMA source), and its `stop`
 /// must be truthful.
-#[cfg_attr(
-    all(
-        target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208", feature = "ch573")
-    ),
-    link_section = ".highcode"
-)]
+#[cfg_attr(highcode_tx_carveout, link_section = ".highcode")]
 #[inline(never)]
 pub unsafe fn transmit<H: LinkHost, R: LinkRadio, C: InstantUs>(
     radio: &mut R,
@@ -1317,13 +1299,7 @@ fn report_connection<H: LinkHost, E: AesEngine>(host: &mut H, s: &Session<E>) ->
 /// After `receive` returns a packet, the backend may still be running for
 /// turnaround. `EventEnd::Close` leaves the stop to `close_session`.
 /// `EventEnd::Stopped` means a stop did not confirm idle.
-#[cfg_attr(
-    all(
-        target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208")
-    ),
-    link_section = ".highcode"
-)]
+#[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
@@ -1863,11 +1839,11 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 // LL_ENC_REQ was accepted; only the empty acknowledgement may
                 // share this window until LL_ENC_RSP is queued.
             } else if let Some(pdu) = {
-                #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+                #[cfg(control_fifo_2)]
                 {
                     pop_control_slot(&mut s.pending_control, &mut s.pending_control_next)
                 }
-                #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+                #[cfg(not(control_fifo_2))]
                 {
                     s.pending_control.take()
                 }
@@ -2003,13 +1979,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
 }
 
 /// Queue the next plaintext LL fragment of the Host ACL packet.
-#[cfg_attr(
-    all(
-        target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208")
-    ),
-    link_section = ".highcode"
-)]
+#[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
 fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Session<E>) {
     if s.pending_host.is_none() {
         let Some(acl) = host.take_tx_acl() else {
@@ -2369,11 +2339,11 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
             host.terminate_committed();
             Some((enc.encrypt(3, &[2, reason], &mut out), Some(reason)))
         } else if let Some(pdu) = {
-            #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+            #[cfg(control_fifo_2)]
             {
                 pop_control_slot(&mut s.pending_control, &mut s.pending_control_next)
             }
-            #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+            #[cfg(not(control_fifo_2))]
             {
                 s.pending_control.take()
             }
