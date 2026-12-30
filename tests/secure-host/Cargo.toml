@@ -9,12 +9,13 @@ publish = false
 # The example's `secure` feature gates the SMP/bond code in host.rs; the test
 # crate declares the same gate so the same source compiles here.
 [features]
-secure = []
+secure = ["wchble-trouble/client-att"]
 # Compiles the example's S3 acceptance control characteristic (`DEL!`).
 accept-control = ["secure"]
 
 [dependencies]
 wchble = { path = "../..", features = ["ch585", "controller"] }
+wchble-trouble = { path = "../../crates/wchble-trouble" }
 trouble-host = { path = "../../../trouble/host", default-features = false, features = [
     "peripheral",
     "gatt",

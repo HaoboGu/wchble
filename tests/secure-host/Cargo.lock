@@ -1027,6 +1027,17 @@ dependencies = [
  "portable-atomic",
  "trouble-host",
  "wchble",
+ "wchble-trouble",
+]
+
+[[package]]
+name = "wchble-trouble"
+version = "0.1.0"
+dependencies = [
+ "embassy-sync",
+ "heapless",
+ "trouble-host",
+ "wchble",
 ]
 
 [[package]]
