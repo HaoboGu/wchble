@@ -24,57 +24,119 @@ pub trait AesFromKey: AesEngine {
 pub trait LinkExtras {
     type Aes: AesFromKey;
 
-    fn local_features(&self) -> [u8; 8];
+    #[inline(always)]
+    fn local_features(&self) -> [u8; 8] {
+        [0; 8]
+    }
     /// Whether this peripheral may initiate an LL feature exchange.
+    #[inline(always)]
     fn allows_feature_request(&self) -> bool {
         true
     }
 
-    fn stat_inc(&mut self, slot: usize);
-    fn stat_put(&mut self, slot: usize, value: u32);
-    fn stat_get(&self, slot: usize) -> u32;
-    fn sec_inc(&mut self, slot: usize);
-    fn sec_put(&mut self, slot: usize, value: u32);
+    #[inline(always)]
+    fn stat_inc(&mut self, _slot: usize) {}
+    #[inline(always)]
+    fn stat_put(&mut self, _slot: usize, _value: u32) {}
+    #[inline(always)]
+    fn stat_get(&self, _slot: usize) -> u32 {
+        0
+    }
+    #[inline(always)]
+    fn sec_inc(&mut self, _slot: usize) {}
+    #[inline(always)]
+    fn sec_put(&mut self, _slot: usize, _value: u32) {}
+    #[inline(always)]
     fn sec_error(&mut self, reason: u8) {
         self.sec_inc(12);
         self.sec_put(15, u32::from(reason));
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn trace(
         &mut self,
-        now_us: u32,
-        kind: u32,
-        event: u16,
-        channel: u8,
-        header: u8,
-        len: u8,
-        a: u32,
-        b: u32,
-    );
+        _now_us: u32,
+        _kind: u32,
+        _event: u16,
+        _channel: u8,
+        _header: u8,
+        _len: u8,
+        _a: u32,
+        _b: u32,
+    ) {
+    }
 
-    fn diag_acl_raw(&mut self, llid: u8, payload: &[u8], ciphertext: bool);
+    #[inline(always)]
+    fn diag_acl_raw(&mut self, _llid: u8, _payload: &[u8], _ciphertext: bool) {}
+    #[inline(always)]
     fn diag_acl_tx(&mut self, _llid: u8, _payload: &[u8]) {}
-    fn diag_acl_plain(&mut self, llid: u8, payload: &[u8]);
-    fn diag_control_opcode(&mut self, opcode: u8);
-    fn note_bad_pdu(&mut self, header: u8, len: usize);
-    fn note_rx_frame(&mut self, len: usize);
-    fn note_rx_oversize(&mut self);
-    fn note_start_req_queued(&mut self);
-    fn note_start_rsp_queued(&mut self);
-    fn diag_skipped_event(&mut self);
+    #[inline(always)]
+    fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {}
+    #[inline(always)]
+    fn diag_control_opcode(&mut self, _opcode: u8) {}
+    #[inline(always)]
+    fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
+    #[inline(always)]
+    fn note_rx_frame(&mut self, _len: usize) {}
+    #[inline(always)]
+    fn note_rx_oversize(&mut self) {}
+    #[inline(always)]
+    fn note_start_req_queued(&mut self) {}
+    #[inline(always)]
+    fn note_start_rsp_queued(&mut self) {}
+    #[inline(always)]
+    fn diag_skipped_event(&mut self) {}
 
     /// Fill `peer_rpa`/`peer_identity` before the bridge publishes the link.
+    #[inline(always)]
     fn resolve_peer(&mut self, _soft: &mut SoftRunner, _info: &mut ConnectionInfo) {}
     /// The bridge accepted the link (privacy bookkeeping, for example).
+    #[inline(always)]
     fn published_connection(&mut self, _soft: &mut SoftRunner) {}
 
-    fn publish_x1(&mut self, snapshot: &X1Snapshot);
+    #[inline(always)]
+    fn publish_x1(&mut self, _snapshot: &X1Snapshot) {}
 
-    fn idle_gap(&mut self, soft: &mut SoftRunner, deadline: u32, until: u32);
-    fn after_close(&mut self, soft: &mut SoftRunner);
-    fn on_disconnect_request(&mut self, reason: u8);
-    fn pre_iteration(&mut self);
+    #[inline(always)]
+    fn idle_gap(&mut self, _soft: &mut SoftRunner, _deadline: u32, _until: u32) {}
+    #[inline(always)]
+    fn after_close(&mut self, _soft: &mut SoftRunner) {}
+    #[inline(always)]
+    fn on_disconnect_request(&mut self, _reason: u8) {}
+    #[inline(always)]
+    fn pre_iteration(&mut self) {}
+}
+
+/// Zero-overhead [`LinkExtras`] implementation for applications without
+/// custom diagnostics or idle hooks.
+pub struct NoopExtras<A: AesFromKey = crate::crypto::Aes128> {
+    local_features: [u8; 8],
+    _aes: core::marker::PhantomData<fn() -> A>,
+}
+
+impl<A: AesFromKey> NoopExtras<A> {
+    pub const fn new(local_features: [u8; 8]) -> Self {
+        Self {
+            local_features,
+            _aes: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<A: AesFromKey> Default for NoopExtras<A> {
+    fn default() -> Self {
+        Self::new([0; 8])
+    }
+}
+
+impl<A: AesFromKey> LinkExtras for NoopExtras<A> {
+    type Aes = A;
+
+    #[inline(always)]
+    fn local_features(&self) -> [u8; 8] {
+        self.local_features
+    }
 }
 
 /// HCI status for a Reset the RF owner could not carry out.
@@ -492,25 +554,12 @@ mod tests {
         fn sec_put(&mut self, slot: usize, value: u32) {
             self.counters.borrow_mut().sec[slot] = value;
         }
-        fn trace(&mut self, _a: u32, _b: u32, _c: u16, _d: u8, _e: u8, _f: u8, _g: u32, _h: u32) {}
-        fn diag_acl_raw(&mut self, _llid: u8, _payload: &[u8], _ciphertext: bool) {}
-        fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {}
-        fn diag_control_opcode(&mut self, _opcode: u8) {}
-        fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
-        fn note_rx_frame(&mut self, _len: usize) {}
-        fn note_rx_oversize(&mut self) {}
-        fn note_start_req_queued(&mut self) {}
-        fn note_start_rsp_queued(&mut self) {}
-        fn diag_skipped_event(&mut self) {}
-        fn publish_x1(&mut self, _snapshot: &X1Snapshot) {}
         fn idle_gap(&mut self, _soft: &mut SoftRunner, _deadline: u32, until: u32) {
             self.now.set(until);
         }
         fn after_close(&mut self, _soft: &mut SoftRunner) {
             self.closes.set(self.closes.get() + 1);
         }
-        fn on_disconnect_request(&mut self, _reason: u8) {}
-        fn pre_iteration(&mut self) {}
     }
 
     /// Every test here touches the global channels and link table.
@@ -1205,5 +1254,16 @@ mod tests {
         assert_eq!(queue_and_pump(&mut b.soft, 0x1f), 0);
         while b.soft.pump_once() {}
         assert!(drain_packets().is_empty());
+    }
+
+    #[test]
+    fn noop_extras_compiles_with_runner_host() {
+        let _guard = serial();
+        let mut soft = SoftRunner::new();
+        let mut host = RunnerHost::new(&mut soft, NoopExtras::<crate::crypto::Aes128>::default());
+        assert_eq!(host.local_features(), [0; 8]);
+        assert!(host.allows_feature_request());
+        assert_eq!(host.stat_get(0), 0);
+        host.stat_inc(0);
     }
 }
