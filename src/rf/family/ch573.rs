@@ -1314,6 +1314,7 @@ mod isr {
     pub static ENTRIES: AtomicU32 = AtomicU32::new(0);
     /// LinkRadio bring-up budgets: max stop/arm time and capture reloads.
     pub static LINK_STOP_MAX_US: AtomicU32 = AtomicU32::new(0);
+    pub static LINK_STOP_TIMEOUT_CMD: AtomicU32 = AtomicU32::new(0);
     pub static LINK_ARM_MAX_US: AtomicU32 = AtomicU32::new(0);
     pub static LINK_ARM_TICKS: AtomicU32 = AtomicU32::new(0);
     /// Scheduled TX bit9 to subsequent RX arm, paired within one event.
@@ -1367,6 +1368,7 @@ unsafe fn mask_ble_lines() {
         regs::write(PFIC_BASE, PFIC_ITHRESDR, 0x10);
         regs::write(PFIC_BASE, PFIC_IRER, (1 << 21) | (1 << 20));
         regs::write(PFIC_BASE, PFIC_ITHRESDR, thr);
+        #[cfg(target_arch = "riscv32")]
         core::arch::asm!("fence.i", options(nostack, preserves_flags));
     }
 }
@@ -1446,6 +1448,7 @@ pub fn ble_isr() {
 // Fast-interrupt entry installed by `install_ble_irq`. The VTF path does no
 // hardware register stacking (see `LLE_IRQLibFunction` in `lle.o`), so this
 // saves every caller-saved register before calling `ble_isr` and `mret`s.
+#[cfg(target_arch = "riscv32")]
 core::arch::global_asm!(
     r#"
     .section .highcode, "ax"
@@ -1492,11 +1495,13 @@ __wchble_ch573_ble_vtf:
 "#
 );
 
+#[cfg(target_arch = "riscv32")]
 #[unsafe(no_mangle)]
 extern "C" fn __wchble_ch573_ble_vtf_body() {
     ble_isr();
 }
 
+#[cfg(target_arch = "riscv32")]
 extern "C" {
     fn __wchble_ch573_ble_vtf();
 }
@@ -1510,6 +1515,7 @@ extern "C" {
 ///
 /// # Safety
 /// Call once per boot, before enabling the BLE interrupts.
+#[cfg(target_arch = "riscv32")]
 pub unsafe fn install_ble_irq() {
     let addr = __wchble_ch573_ble_vtf as *const () as usize as u32;
     unsafe {
@@ -1566,9 +1572,14 @@ pub fn arm_end_ticks() -> u32 {
     isr::ARM_END_TICKS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Longest `LinkRadio::stop` observed, in µs (bring-up diagnostic).
+/// Longest successful `LinkRadio::stop` observed, in µs (bring-up diagnostic).
 pub fn link_stop_max_us() -> u32 {
     isr::LINK_STOP_MAX_US.load(core::sync::atomic::Ordering::Relaxed)
+}
+/// BUSY and FORCE_STOP bits from the last timed-out stop poll, zero until
+/// a timeout. Captured before returning control to the RF owner.
+pub fn link_stop_timeout_cmd() -> u32 {
+    isr::LINK_STOP_TIMEOUT_CMD.load(core::sync::atomic::Ordering::Relaxed)
 }
 /// Longest `rx_basic` arm observed, in µs. Requires `ch573-window-diag`.
 pub fn link_arm_max_us() -> u32 {
@@ -2102,8 +2113,8 @@ impl LinkRadio for Ch573Radio {
     }
 
     #[cfg_attr(
-        // Same SRAM budget note as `rx_basic`: stop is post-TX cleanup.
-        all(target_arch = "riscv32", not(feature = "small-ram")),
+        // finish_rx calls stop before the link layer can read a new PDU.
+        any(ch573_poll_ram, all(target_arch = "riscv32", not(feature = "small-ram"))),
         link_section = ".highcode"
     )]
     #[inline(never)]
@@ -2113,10 +2124,15 @@ impl LinkRadio for Ch573Radio {
             regs::rmw(LLE_BASE, lle::MODE, lle_mode::DIR_MASK, 0);
             regs::rmw(LLE_BASE, lle::CMD, 0, lle_cmd::FORCE_STOP);
         }
-        while unsafe { regs::read(LLE_BASE, lle::CMD) } & (lle_cmd::BUSY_MASK | lle_cmd::FORCE_STOP)
-            != 0
-        {
+        loop {
+            let pending = unsafe { regs::read(LLE_BASE, lle::CMD) }
+                & (lle_cmd::BUSY_MASK | lle_cmd::FORCE_STOP);
+            if pending == 0 {
+                break;
+            }
             if clock.now_us().wrapping_sub(entered) >= 100 {
+                // A later debugger read can miss the condition that timed out.
+                isr::LINK_STOP_TIMEOUT_CMD.store(pending, core::sync::atomic::Ordering::Relaxed);
                 return false;
             }
         }
