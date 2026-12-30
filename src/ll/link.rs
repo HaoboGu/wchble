@@ -11,10 +11,12 @@
 
 use crate::crypto::engine::AesEngine;
 use crate::crypto::BLE_MIC_LEN;
-use crate::hci::connection::{ConnectionInfo, RadioRequest, TxAcl, TxTag};
+use crate::hci::connection::{ConnectionInfo, RadioRequest, TxAcl, TxAclSlot, TxTag};
 use crate::hci::runner::LtkReply;
 use crate::ll::acl::{LinkSequence, RxStatus};
-use crate::ll::conn::{ChannelSelectionAlgorithm, ConnError, ConnectParams, PeripheralConnection};
+use crate::ll::conn::{
+    validate_instant, ChannelSelectionAlgorithm, ConnError, ConnectParams, PeripheralConnection,
+};
 use crate::ll::ctrl::{
     termination_reason, ConnParamParams, ControlAction, ControlPdu, ControlState, EncReq,
     LocalVersion, FEATURE_LE_ENCRYPTION,
@@ -195,6 +197,13 @@ pub trait LinkHost {
     /// Returns false when the bridge refuses the fragment.
     fn receive_acl(&mut self, llid: u8, payload: &[u8]) -> bool;
     fn take_tx_acl(&mut self) -> Option<TxAcl>;
+    /// Stage the next Host ACL packet directly into `out`.
+    /// The default preserves the older return-by-value implementations.
+    fn take_tx_acl_into(&mut self, out: &mut TxAclSlot<'_>) {
+        if let Some(acl) = self.take_tx_acl() {
+            out.write(acl);
+        }
+    }
     /// Whether [`Self::take_tx_acl`] would return a packet. Sets the MD bit,
     /// so the Central keeps the event open while Host data is queued.
     fn has_tx_acl(&self) -> bool {
@@ -407,7 +416,86 @@ struct PendingHost {
     fragments: u32,
 }
 
-/// An LL control PDU whose parsing does not depend on the event Instant.
+/// Optional storage for [`PendingHost`] that lets the Host copy directly into
+/// the session field before it becomes initialized.
+struct PendingHostSlot {
+    value: core::mem::MaybeUninit<PendingHost>,
+    active: bool,
+}
+
+impl PendingHostSlot {
+    const fn empty() -> Self {
+        Self {
+            value: core::mem::MaybeUninit::uninit(),
+            active: false,
+        }
+    }
+
+    #[inline(always)]
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline(always)]
+    fn acl_slot(&mut self) -> &mut core::mem::MaybeUninit<TxAcl> {
+        // SAFETY: `MaybeUninit::as_mut_ptr` is valid for the field projection;
+        // `TxAcl` and `MaybeUninit<TxAcl>` have the same layout.
+        unsafe {
+            &mut *core::ptr::addr_of_mut!((*self.value.as_mut_ptr()).acl)
+                .cast::<core::mem::MaybeUninit<TxAcl>>()
+        }
+    }
+
+    /// Stage the next Host ACL packet via `host.take_tx_acl_into` and activate
+    /// the slot only if `host` initialized it.
+    #[inline(always)]
+    fn stage<H: LinkHost>(&mut self, host: &mut H) -> bool {
+        debug_assert!(!self.active);
+        let mut slot = TxAclSlot::new(self.acl_slot());
+        host.take_tx_acl_into(&mut slot);
+        if !slot.is_written() {
+            return false;
+        }
+        self.activate();
+        true
+    }
+
+    /// Mark the slot live after `acl_slot` was initialized by `TxAclSlot`.
+    #[inline(always)]
+    fn activate(&mut self) {
+        debug_assert!(!self.active);
+        // SAFETY: the caller initialized `acl` via `TxAclSlot`; offset/fragments
+        // are plain integers written below before the slot becomes readable.
+        unsafe {
+            let ptr = self.value.as_mut_ptr();
+            (*ptr).offset = 0;
+            (*ptr).fragments = 0;
+        }
+        self.active = true;
+    }
+
+    #[inline(always)]
+    fn as_mut(&mut self) -> Option<&mut PendingHost> {
+        if self.active {
+            // SAFETY: `active` is only set after `acl` and the counters were
+            // initialized.
+            Some(unsafe { self.value.assume_init_mut() })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.active = false;
+    }
+}
+
+/// An LL control PDU whose parsing is deferred out of the T_IFS response window.
+///
+/// Instant-bearing PDUs (`0x00` / `0x01`) are drained at the end of `run_event`
+/// before `next_event()` advances the counter; non-Instant PDUs are drained in
+/// the post-event idle gap by `service_control`.
 struct DeferredControl {
     len: u8,
     bytes: [u8; 27],
@@ -468,9 +556,29 @@ fn acknowledges_rx(tx_header: u8, rx_header: u8) -> bool {
     (tx_header & 0x04 != 0) != (rx_header & 0x08 != 0)
 }
 
-/// Control PDUs that carry no Instant and may be answered one event later.
-fn deferrable_control(opcode: u8) -> bool {
-    matches!(opcode, 0x08 | 0x09 | 0x0c | 0x14 | 0x15 | 0x16 | 0x17)
+/// Control PDUs that may be parsed outside the T_IFS response window.
+fn deferrable_control(payload: &[u8], event_counter: u16, can_defer_instant: bool) -> bool {
+    match payload.first() {
+        // Channel map / connection update only move out of the response
+        // window when their Instant is valid (`0..0x7fff` per Core Vol 6
+        // Part B §5.5.1) and at least two events ahead (`2..0x7fff`), and
+        // only when encryption/control queue will let the post-event drain
+        // commit them before `next_event()`.
+        Some(0x00) if payload.len() == 12 => {
+            let instant = u16::from_le_bytes([payload[10], payload[11]]);
+            can_defer_instant
+                && validate_instant(event_counter, instant).is_ok()
+                && instant.wrapping_sub(event_counter) >= 2
+        }
+        Some(0x01) if payload.len() == 8 => {
+            let instant = u16::from_le_bytes([payload[6], payload[7]]);
+            can_defer_instant
+                && validate_instant(event_counter, instant).is_ok()
+                && instant.wrapping_sub(event_counter) >= 2
+        }
+        Some(0x08 | 0x09 | 0x0c | 0x0e | 0x14 | 0x15 | 0x16 | 0x17) => true,
+        _ => false,
+    }
 }
 
 fn reached(now: u32, deadline: u32) -> bool {
@@ -622,7 +730,7 @@ pub struct Session<E: AesEngine> {
     /// End the link once the control PDU in `pending_control` is acknowledged.
     terminate_after_control: Option<u8>,
     terminate_requested: Option<u8>,
-    update_instant: Option<u16>,
+    update_instant: Option<(u16, bool)>,
     /// Status plus the live interval/latency/timeout for the Host's LE
     /// Connection Update Complete, held until the bridge accepts it.
     update_report: Option<(u8, u16, u16, u16)>,
@@ -633,11 +741,12 @@ pub struct Session<E: AesEngine> {
     rx_encrypted: bool,
     enc_rsp_queued: bool,
     enc_rsp_sent: bool,
-    pending_start_rsp: Option<EncTx>,
+    /// Pre-built ciphertext PDU: LL_START_ENC_RSP while `enc_active` is false,
+    /// otherwise one encrypted control or ACL PDU prepared in the idle gap.
+    /// All three uses are mutually exclusive.
+    pending_enc: Option<EncTx>,
     enc_change_pending: bool,
-    pending_enc_control: Option<EncTx>,
-    pending_enc_acl: Option<EncTx>,
-    pending_host: Option<PendingHost>,
+    pending_host: PendingHostSlot,
     /// X1 telemetry: (our ADV ChSel, the CONNECT_IND ChSel).
     chsel: (bool, bool),
     max_tx_pdu: u16,
@@ -712,11 +821,9 @@ impl<E: AesEngine> Session<E> {
             rx_encrypted: false,
             enc_rsp_queued: false,
             enc_rsp_sent: false,
-            pending_start_rsp: None,
+            pending_enc: None,
             enc_change_pending: false,
-            pending_enc_control: None,
-            pending_enc_acl: None,
-            pending_host: None,
+            pending_host: PendingHostSlot::empty(),
             chsel: (advertiser_chsel, initiator_chsel),
             max_tx_pdu: 0,
             max_rx_pdu: 0,
@@ -756,16 +863,61 @@ impl<E: AesEngine> Session<E> {
         core::mem::take(&mut self.event_served)
     }
 
+    /// Record the Instant of an accepted `LL_CONNECTION_UPDATE_IND` so
+    /// [`Self::report_update_instant`] can notify the Host when it lands.
+    ///
+    /// When `instant == conn.event_counter()`, `ControlState::on_pdu` has
+    /// already applied the new parameters, so queue `update_report` right away.
+    /// Per Core Vol 6, Part B, §5.1.1, unsolicited anchor-point moves that
+    /// leave interval, latency and timeout unchanged do not notify the Host,
+    /// whereas Host-initiated `HCI_LE_Connection_Update` always completes per
+    /// Core Vol 4, Part E, §7.7.65.3.
+    fn record_update_instant(
+        conn: &PeripheralConnection,
+        prev: ConnectParams,
+        host_initiated: bool,
+        update_instant: &mut Option<(u16, bool)>,
+        update_report: &mut Option<(u8, u16, u16, u16)>,
+        payload: &[u8],
+    ) {
+        if payload.first() != Some(&0x00) || payload.len() != 12 {
+            return;
+        }
+        let interval = u16::from_le_bytes([payload[4], payload[5]]);
+        let latency = u16::from_le_bytes([payload[6], payload[7]]);
+        let timeout = u16::from_le_bytes([payload[8], payload[9]]);
+        let instant = u16::from_le_bytes([payload[10], payload[11]]);
+        let notify = host_initiated
+            || (interval, latency, timeout) != (prev.interval, prev.latency, prev.timeout);
+        if instant == conn.event_counter() {
+            *update_instant = None;
+            if notify {
+                *update_report = Some((
+                    0,
+                    conn.params.interval,
+                    conn.params.latency,
+                    conn.params.timeout,
+                ));
+            }
+        } else {
+            *update_instant = Some((instant, notify));
+        }
+    }
+
     /// Publish a queued Connection Update once its instant has passed.
     fn report_update_instant(&mut self) {
-        if self.update_instant == Some(self.conn.event_counter()) {
-            self.update_instant = None;
-            self.update_report = Some((
-                0,
-                self.conn.params.interval,
-                self.conn.params.latency,
-                self.conn.params.timeout,
-            ));
+        if let Some((instant, notify)) = self.update_instant {
+            if instant == self.conn.event_counter() {
+                self.update_instant = None;
+                if notify {
+                    self.update_report = Some((
+                        0,
+                        self.conn.params.interval,
+                        self.conn.params.latency,
+                        self.conn.params.timeout,
+                    ));
+                }
+            }
         }
     }
 
@@ -985,9 +1137,7 @@ impl<E: AesEngine> Session<E> {
             && !self.enc_rsp_queued
             && !self.enc_change_pending
             && self.pending_control.is_none()
-            && self.pending_enc_control.is_none()
-            && self.pending_enc_acl.is_none()
-            && self.pending_start_rsp.is_none()
+            && self.pending_enc.is_none()
     }
 
     fn x1_snapshot(&self) -> X1Snapshot {
@@ -1484,7 +1634,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // or an Empty PDU; the corrupt packet does not advance the SN.
             let retry = s.link.has_outstanding();
             s.link
-                .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
+                .set_more_data(s.pending_host.is_active() || host.has_tx_acl());
             let frame_len = s.link.prepare_tx_pdu(&mut tx.0);
             let tx_end = packet
                 .end
@@ -1661,16 +1811,20 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                         _ => {
                             host.diag_control_opcode(payload[0]);
                             note_control_rx(s, payload);
-                            // These procedures have no Instant and tolerate a
-                            // reply one event later, so parse them in the
-                            // post-event idle gap rather than inside the
-                            // window.
-                            if deferrable_control(payload[0])
-                                && s.deferred_control.len == 0
+                            // Defer control PDUs whose parsing is safe outside the
+                            // T_IFS response window (either Instant-free or with
+                            // a safe future Instant drained before `next_event`).
+                            if deferrable_control(
+                                payload,
+                                s.conn.event_counter(),
+                                s.encryption_idle() && s.has_control_room(),
+                            ) && s.deferred_control.len == 0
                                 && payload.len() <= 27
                             {
                                 s.deferred_control.store(payload);
                             } else {
+                                let prev_params = s.conn.params;
+                                let host_initiated = s.control.conn_param_busy();
                                 match s.control.on_pdu(&mut s.conn, payload, LOCAL_VERSION) {
                                     Ok(action) => {
                                         // DLE takes effect once the request or
@@ -1696,12 +1850,14 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                                 });
                                             }
                                             ControlAction::None => {
-                                                if payload[0] == 0 && payload.len() == 12 {
-                                                    s.update_instant = Some(u16::from_le_bytes([
-                                                        payload[10],
-                                                        payload[11],
-                                                    ]));
-                                                }
+                                                Session::<E>::record_update_instant(
+                                                    &s.conn,
+                                                    prev_params,
+                                                    host_initiated,
+                                                    &mut s.update_instant,
+                                                    &mut s.update_report,
+                                                    payload,
+                                                );
                                             }
                                         }
                                     }
@@ -1756,42 +1912,28 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             } else if s.enc_active {
                 // The IFS budget only covers copying the prepared PDU into the
                 // link layer, so borrow its slot in place instead of moving it.
-                let mut queued = 0u8;
-                let mut terminate = None;
-                if let Some(tx) = s.pending_enc_control.as_ref() {
+                if let Some(tx) = s.pending_enc.as_ref() {
+                    let terminate = tx.terminate;
                     s.link
                         .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
                         .unwrap();
                     s.acl_tag = tx.tag;
-                    terminate = tx.terminate;
-                    queued = 1;
-                } else if let Some(tx) = s.pending_enc_acl.as_ref() {
-                    s.link
-                        .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
-                        .unwrap();
-                    s.acl_tag = tx.tag;
-                    queued = 2;
-                }
-                if queued != 0 {
-                    match queued {
-                        1 => s.pending_enc_control = None,
-                        _ => s.pending_enc_acl = None,
-                    }
+                    s.pending_enc = None;
                     if let Some(reason) = terminate {
                         s.terminate_queued(reason, packet.end);
                     }
                     host.sec_inc(SEC_ENCRYPTED_TX);
                 }
-            } else if s.pending_start_rsp.is_some() {
+            } else if s.pending_enc.is_some() {
                 // The Central's encrypted LL_START_ENC_RSP was the previous
                 // event's PDU: answer with our precomputed encrypted response.
-                if let Some(tx) = s.pending_start_rsp.as_ref() {
+                if let Some(tx) = s.pending_enc.as_ref() {
                     s.link
                         .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
                         .unwrap();
                     s.acl_tag = tx.tag;
                 }
-                s.pending_start_rsp = None;
+                s.pending_enc = None;
                 s.enc_active = true;
                 s.enc_change_pending = true;
                 // TX grows by the MIC now that our PDUs are encrypted.
@@ -1868,7 +2010,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         // packet, or another queued one), so the Central keeps the event
         // open instead of closing it after a single exchange.
         s.link
-            .set_more_data(s.pending_host.is_some() || host.has_tx_acl());
+            .set_more_data(s.pending_host.is_active() || host.has_tx_acl());
         let frame_len = s.link.prepare_tx_pdu(&mut tx.0);
         let tx_end = packet
             .end
@@ -1964,6 +2106,10 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             s.conn.rx_end_us(),
         );
     }
+    // Commit any deferred Instant-bearing PDU (`LL_CONNECTION_UPDATE_IND` /
+    // `LL_CHANNEL_MAP_IND`) against the reception `event_counter` before
+    // `next_event()` advances it or a skipped-event loop runs.
+    drain_deferred_instant_control(host, s, clock.now_us());
     // The scheduler table owns advancement in `AdvanceOwner::Table` mode and
     // runs the same update-instant bookkeeping in `advance_one`.
     if s.advance_owner == AdvanceOwner::SelfRun {
@@ -1978,23 +2124,31 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     }
 }
 
-/// Queue the next plaintext LL fragment of the Host ACL packet.
-#[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
-fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Session<E>) {
-    if s.pending_host.is_none() {
-        let Some(acl) = host.take_tx_acl() else {
-            return;
-        };
-        if acl.len == 0 {
-            let _ = host.ack_tx(acl.tag);
+/// Stage the next Host ACL packet directly into `pending_host`, retiring
+/// zero-length packets immediately.
+#[inline(always)]
+fn stage_next_host_acl<H: LinkHost>(host: &mut H, pending_host: &mut PendingHostSlot) {
+    if !pending_host.is_active() {
+        if !pending_host.stage(host) {
             return;
         }
-        host.diag_acl_tx(acl.llid, &acl.bytes[..acl.len]);
-        s.pending_host = Some(PendingHost {
-            acl,
-            offset: 0,
-            fragments: 0,
-        });
+        let host_pdu = pending_host.as_mut().unwrap();
+        if host_pdu.acl.len == 0 {
+            let tag = host_pdu.acl.tag;
+            pending_host.clear();
+            let _ = host.ack_tx(tag);
+        } else {
+            host.diag_acl_tx(host_pdu.acl.llid, &host_pdu.acl.bytes[..host_pdu.acl.len]);
+        }
+    }
+}
+
+/// Queue the next plaintext LL fragment of the Host ACL packet.
+#[cfg_attr(highcode_tifs, link_section = ".highcode")]
+fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Session<E>) {
+    stage_next_host_acl(host, &mut s.pending_host);
+    if !s.pending_host.is_active() {
+        return;
     }
     let max = usize::from(s.link.tx_max_payload());
     let done = {
@@ -2022,7 +2176,7 @@ fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Ses
         if fragments > 1 {
             s.host_packets_segmented += 1;
         }
-        s.pending_host = None;
+        s.pending_host.clear();
         s.acl_tag = Some(tag);
     }
 }
@@ -2116,7 +2270,46 @@ pub fn service_encryption<E: AesEngine, H: LinkHost<Aes = E>>(
     None
 }
 
-/// Parse a DLE control PDU outside the response window, then queue its reply.
+/// Drain a deferred Instant-bearing control PDU (`0x00` / `0x01`) right after
+/// the event loop while `event_counter` still matches reception.
+#[inline(never)]
+fn drain_deferred_instant_control<E: AesEngine, H: LinkHost<Aes = E>>(
+    host: &mut H,
+    s: &mut Session<E>,
+    now: u32,
+) {
+    if s.deferred_control.len == 0 || !matches!(s.deferred_control.bytes[0], 0x00 | 0x01) {
+        return;
+    }
+    let deferred_len = usize::from(s.deferred_control.len);
+    s.deferred_control.len = 0;
+    let prev_params = s.conn.params;
+    let host_initiated = s.control.conn_param_busy();
+    match s.control.on_pdu(
+        &mut s.conn,
+        &s.deferred_control.bytes[..deferred_len],
+        LOCAL_VERSION,
+    ) {
+        Ok(action) => {
+            s.apply_data_length(host);
+            if matches!(action, ControlAction::None) {
+                Session::<E>::record_update_instant(
+                    &s.conn,
+                    prev_params,
+                    host_initiated,
+                    &mut s.update_instant,
+                    &mut s.update_report,
+                    &s.deferred_control.bytes[..deferred_len],
+                );
+            }
+        }
+        Err(error) => {
+            s.request_terminate(host, termination_reason(error), now);
+        }
+    }
+}
+
+/// Parse a deferred control PDU outside the response window, then queue its reply.
 pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
     host: &mut H,
     s: &mut Session<E>,
@@ -2130,6 +2323,8 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
         return None;
     }
     let deferred_len = usize::from(s.deferred_control.len);
+    let prev_params = s.conn.params;
+    let host_initiated = s.control.conn_param_busy();
     let result = s.control.on_pdu(
         &mut s.conn,
         &s.deferred_control.bytes[..deferred_len],
@@ -2148,7 +2343,16 @@ pub fn service_control<E: AesEngine, H: LinkHost<Aes = E>>(
                     s.push_control(pdu);
                 }
                 ControlAction::Terminate(reason) => return Some(reason),
-                ControlAction::None => {}
+                ControlAction::None => {
+                    Session::<E>::record_update_instant(
+                        &s.conn,
+                        prev_params,
+                        host_initiated,
+                        &mut s.update_instant,
+                        &mut s.update_report,
+                        &s.deferred_control.bytes[..deferred_len],
+                    );
+                }
             }
         }
         Err(error) => {
@@ -2322,11 +2526,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
 ) -> Option<u8> {
     // The peer's terminate is waiting for an ACK event: only the empty
     // continuation may go out, matching the plaintext rule.
-    if !s.enc_active
-        || s.remote_terminate.is_some()
-        || s.pending_enc_control.is_some()
-        || s.pending_enc_acl.is_some()
-    {
+    if !s.enc_active || s.remote_terminate.is_some() || s.pending_enc.is_some() {
         return None;
     }
     s.absorb_host_disconnect(host, 0);
@@ -2355,7 +2555,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         if let Some((result, terminate)) = prepared {
             match result {
                 Ok(len) => {
-                    s.pending_enc_control = Some(EncTx {
+                    s.pending_enc = Some(EncTx {
                         llid: 3,
                         bytes: out,
                         len: len as u8,
@@ -2370,21 +2570,8 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
             }
         }
     }
-    if s.pending_enc_control.is_none() && s.pending_enc_acl.is_none() {
-        if s.pending_host.is_none() {
-            if let Some(acl) = host.take_tx_acl() {
-                if acl.len == 0 {
-                    let _ = host.ack_tx(acl.tag);
-                } else {
-                    host.diag_acl_tx(acl.llid, &acl.bytes[..acl.len]);
-                    s.pending_host = Some(PendingHost {
-                        acl,
-                        offset: 0,
-                        fragments: 0,
-                    });
-                }
-            }
-        }
+    if s.pending_enc.is_none() {
+        stage_next_host_acl(host, &mut s.pending_host);
         // The MIC lives inside the negotiated on-air limit.
         let max_plain = usize::from(s.link.tx_max_payload()).saturating_sub(BLE_MIC_LEN);
         let prepared = if let Some(host_pdu) = s.pending_host.as_mut() {
@@ -2420,7 +2607,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
             None
         };
         if let Some((llid, out, len, tag, offset, fragments)) = prepared {
-            s.pending_enc_acl = Some(EncTx {
+            s.pending_enc = Some(EncTx {
                 llid,
                 bytes: out,
                 len: len as u8,
@@ -2436,7 +2623,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
                 if fragments > 1 {
                     s.host_packets_segmented += 1;
                 }
-                s.pending_host = None;
+                s.pending_host.clear();
             }
         }
     }
@@ -2483,7 +2670,7 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                 Ok(bytes) => {
                     let mut out = [0u8; MAX_ENCRYPTED];
                     out[..bytes.len()].copy_from_slice(bytes);
-                    s.pending_start_rsp = Some(EncTx {
+                    s.pending_enc = Some(EncTx {
                         llid: 3,
                         bytes: out,
                         len: bytes.len() as u8,
@@ -2506,6 +2693,8 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
             host.stat_put(STAT_LAST_CONTROL, u32::from(plain[0]));
             host.diag_control_opcode(plain[0]);
             note_control_rx(s, &plain);
+            let prev_params = s.conn.params;
+            let host_initiated = s.control.conn_param_busy();
             match s.control.on_pdu(&mut s.conn, &plain[..len], LOCAL_VERSION) {
                 Ok(action) => {
                     // DLE takes effect once the request or response has been
@@ -2537,9 +2726,14 @@ pub fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                             });
                         }
                         ControlAction::None => {
-                            if plain[0] == 0 && len == 12 {
-                                s.update_instant = Some(u16::from_le_bytes([plain[10], plain[11]]));
-                            }
+                            Session::<E>::record_update_instant(
+                                &s.conn,
+                                prev_params,
+                                host_initiated,
+                                &mut s.update_instant,
+                                &mut s.update_report,
+                                &plain[..len],
+                            );
                         }
                     }
                 }
@@ -2751,6 +2945,9 @@ unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Instan
         prepare = s.conn.rx_start_us().wrapping_sub(100);
         if reason.is_none() {
             reason = s.expiration(host, clock.now_us());
+        }
+        if reason.is_none() {
+            s.report_update_instant();
         }
     }
     // AES-CCM runs only while at least 3 ms remain before RX arming.

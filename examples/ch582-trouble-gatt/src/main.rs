@@ -66,15 +66,30 @@ type BondStore = ();
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RESOURCES: StaticCell<BleResources> = StaticCell::new();
 
+#[cfg(any(
+    all(feature = "short-run", feature = "long-run"),
+    all(feature = "short-run", feature = "long-run-1800"),
+    all(feature = "long-run", feature = "long-run-1800"),
+))]
+compile_error!("enable at most one of `short-run`, `long-run`, `long-run-1800`");
+
 #[no_mangle]
 #[used]
-pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run") { 360 } else { 120 };
+pub static RUN_SECONDS: u32 = if cfg!(feature = "long-run-1800") {
+    1800
+} else if cfg!(feature = "long-run") {
+    360
+} else if cfg!(feature = "short-run") {
+    30
+} else {
+    120
+};
 
 /// `rpa-fast` rotates the RPA quickly; production privacy keeps 900 s.
 const RPA_TIMEOUT_SECS: u32 = if cfg!(feature = "rpa-fast") { 5 } else { 900 };
 
 const STAT_ADV_CRC_ERR: usize = 64;
-const TRACE_ROWS: usize = 8;
+const TRACE_ROWS: usize = 2;
 const TRACE_WORDS: usize = 5;
 const SEC_MAGIC: u32 = 0x5332_3538;
 
@@ -117,6 +132,7 @@ const LOCAL_FEATURES: [u8; 8] = feature_bits(&[
 
 macro_rules! words {
     ($array:ident, $get:ident, $put:ident, $inc:ident) => {
+        #[inline(always)]
         fn $get(i: usize) -> u32 {
             // SAFETY: single-threaded firmware.
             unsafe {
@@ -126,6 +142,7 @@ macro_rules! words {
                     .read_volatile()
             }
         }
+        #[inline(always)]
         fn $put(i: usize, v: u32) {
             // SAFETY: single-threaded firmware.
             unsafe {
@@ -135,6 +152,7 @@ macro_rules! words {
                     .write_volatile(v)
             }
         }
+        #[inline(always)]
         fn $inc(i: usize) {
             $put(i, $get(i).wrapping_add(1));
         }
@@ -311,14 +329,17 @@ impl LinkExtras for Extra<'_> {
         true
     }
 
+    #[inline(always)]
     fn stat_inc(&mut self, slot: usize) {
         inc(slot);
     }
 
+    #[inline(always)]
     fn stat_put(&mut self, slot: usize, value: u32) {
         put(slot, value);
     }
 
+    #[inline(always)]
     fn stat_get(&self, slot: usize) -> u32 {
         get(slot)
     }
@@ -718,7 +739,13 @@ impl<F: Future> IdleHook for GattIdle<'_, '_, F> {
         if let Some(deadline) = deadline_us {
             flush_bonds(&mut self.stores.bonds, self.clock, Some(deadline));
         }
-        idle(soft, self.app.as_mut(), self.app_stats, self.clock, until_us);
+        idle(
+            soft,
+            self.app.as_mut(),
+            self.app_stats,
+            self.clock,
+            until_us,
+        );
     }
 
     fn on_adv_tick(&mut self, soft: &mut SoftRunner) {
@@ -1028,7 +1055,14 @@ fn main() -> ! {
         RPA_TIMEOUT_SECS,
     );
     set_peripheral_address(&host::RANDOM_ADDRESS);
-    run_radio(&mut radio, &clock, &mut led, &mut stores, &mut runner, &stack)
+    run_radio(
+        &mut radio,
+        &clock,
+        &mut led,
+        &mut stores,
+        &mut runner,
+        &stack,
+    )
 }
 
 #[inline(never)]

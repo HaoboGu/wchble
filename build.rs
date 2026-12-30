@@ -7,7 +7,10 @@ fn main() {
         "hci_packet_128",
         "highcode_hot_ll",
         "highcode_non_ch573",
+        "highcode_tifs",
+        "highcode_tifs_non_ch573",
         "highcode_tx_carveout",
+        "small_ram_highcode",
         "control_fifo_2",
         "ll_extended_trace",
     ] {
@@ -19,7 +22,9 @@ fn main() {
     let small_ram = feature("CARGO_FEATURE_SMALL_RAM");
     let ch32v208 = feature("CARGO_FEATURE_CH32V208");
     let ch573 = feature("CARGO_FEATURE_CH573");
+    let ch583 = feature("CARGO_FEATURE_CH583");
     let ch592 = feature("CARGO_FEATURE_CH592");
+    let small_ram_highcode = feature("CARGO_FEATURE_SMALL_RAM_HIGHCODE") && ch583;
 
     // CH573 `small-ram` on device, or an explicit opt-in.
     if (small_ram && ch573) || feature("CARGO_FEATURE_HCI_PACKET_128") {
@@ -33,8 +38,19 @@ fn main() {
         }
     }
 
-    if riscv32 && (!small_ram || ch32v208 || ch573) {
+    if riscv32 && (!small_ram || ch32v208 || small_ram_highcode) {
+        println!("cargo::rustc-cfg=highcode_tifs");
+        if !ch573 {
+            println!("cargo::rustc-cfg=highcode_tifs_non_ch573");
+        }
+    }
+
+    if riscv32 && (!small_ram || ch32v208 || ch573 || small_ram_highcode) {
         println!("cargo::rustc-cfg=highcode_tx_carveout");
+    }
+
+    if riscv32 && small_ram_highcode {
+        println!("cargo::rustc-cfg=small_ram_highcode");
     }
 
     if small_ram || (!ch573 && !ch592) {
