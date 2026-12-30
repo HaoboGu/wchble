@@ -579,6 +579,7 @@ struct RemoteTerminate {
     rx_header: u8,
 }
 
+#[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
 fn pop_control_slot(
     head: &mut Option<ControlPdu>,
     next: &mut Option<ControlPdu>,
@@ -597,6 +598,7 @@ pub struct Session<E: AesEngine> {
     pending_control: Option<ControlPdu>,
     /// Second FIFO slot for `pending_control` so back-to-back LLID=3 PDUs
     /// do not trigger `RxStatus::Backpressure`.
+    #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
     pending_control_next: Option<ControlPdu>,
     /// Control PDU held back while an encryption start owns the link.
     deferred_control_tx: Option<ControlPdu>,
@@ -688,6 +690,7 @@ impl<E: AesEngine> Session<E> {
             link: LinkSequence::new(),
             control,
             pending_control: None,
+            #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
             pending_control_next: None,
             deferred_control_tx: None,
             pending_acl_reply: None,
@@ -943,20 +946,40 @@ impl<E: AesEngine> Session<E> {
 
     /// True while no encryption exchange or queued PDU owns the link.
     fn has_control_room(&self) -> bool {
-        self.pending_control.is_none() || self.pending_control_next.is_none()
+        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+        {
+            self.pending_control.is_none() || self.pending_control_next.is_none()
+        }
+        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        {
+            self.pending_control.is_none()
+        }
     }
 
     fn push_control(&mut self, pdu: ControlPdu) {
+        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
         if self.pending_control.is_none() {
             self.pending_control = Some(pdu);
         } else {
             debug_assert!(self.pending_control_next.is_none());
             self.pending_control_next = Some(pdu);
         }
+        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        {
+            debug_assert!(self.pending_control.is_none());
+            self.pending_control = Some(pdu);
+        }
     }
 
     fn pop_control(&mut self) -> Option<ControlPdu> {
-        pop_control_slot(&mut self.pending_control, &mut self.pending_control_next)
+        #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+        {
+            pop_control_slot(&mut self.pending_control, &mut self.pending_control_next)
+        }
+        #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+        {
+            self.pending_control.take()
+        }
     }
 
     fn encryption_idle(&self) -> bool {
@@ -1550,16 +1573,6 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             break;
         }
         note_rx_pdu(s, payload.len());
-        #[no_mangle]
-        pub static mut BP_DIAG: [u32; 8] = [0; 8];
-
-        #[inline]
-        fn bp_inc(idx: usize) {
-            unsafe {
-                let p = core::ptr::addr_of_mut!(BP_DIAG).cast::<u32>().add(idx);
-                p.write_volatile(p.read_volatile().wrapping_add(1));
-            }
-        }
 
         // After our plaintext LL_START_ENC_REQ, the Central's next non-empty
         // PDU is its encrypted LL_START_ENC_RSP; empty PDUs stay plaintext.
@@ -1735,39 +1748,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 }
             }
             RxStatus::Duplicate => host.stat_inc(STAT_DUPLICATE),
-            RxStatus::Backpressure => {
-                host.stat_inc(STAT_RX_BACKPRESSURE);
-                if s.remote_terminate.is_some() {
-                    bp_inc(0);
-                } else if ciphertext {
-                    bp_inc(6);
-                    if s.deferred_rx.pending {
-                        bp_inc(1);
-                    } else if matches!(llid, 1 | 2) {
-                        let plain_len = payload.len().saturating_sub(BLE_MIC_LEN);
-                        if s.pending_acl_reply.is_some() {
-                            bp_inc(3);
-                        } else if !host.can_receive_acl(llid, plain_len) {
-                            bp_inc(2);
-                        }
-                    }
-                } else {
-                    bp_inc(7);
-                    if matches!(llid, 1 | 2) {
-                        if s.pending_acl_reply.is_some() {
-                            bp_inc(3);
-                        } else if !host.can_receive_acl(llid, payload.len()) {
-                            bp_inc(2);
-                        }
-                    } else if llid == 3 {
-                        if s.pending_control.is_some() {
-                            bp_inc(4);
-                        } else {
-                            bp_inc(5);
-                        }
-                    }
-                }
-            }
+            RxStatus::Backpressure => host.stat_inc(STAT_RX_BACKPRESSURE),
             RxStatus::Invalid => unreachable!(),
         }
         // Captured only for a newly accepted fragment, so duplicates and
@@ -1881,7 +1862,16 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             } else if s.enc_rsp_at != 0 {
                 // LL_ENC_REQ was accepted; only the empty acknowledgement may
                 // share this window until LL_ENC_RSP is queued.
-            } else if let Some(pdu) = s.pop_control() {
+            } else if let Some(pdu) = {
+                #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+                {
+                    pop_control_slot(&mut s.pending_control, &mut s.pending_control_next)
+                }
+                #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+                {
+                    s.pending_control.take()
+                }
+            } {
                 // Ordinary control replies wait for the encryption procedure
                 // to finish; only Empty/TERMINATE PDUs may share that window.
                 s.link.queue(3, pdu.as_bytes()).unwrap();
@@ -2378,9 +2368,16 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
             s.terminate_frozen = true;
             host.terminate_committed();
             Some((enc.encrypt(3, &[2, reason], &mut out), Some(reason)))
-        } else if let Some(pdu) =
-            pop_control_slot(&mut s.pending_control, &mut s.pending_control_next)
-        {
+        } else if let Some(pdu) = {
+            #[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
+            {
+                pop_control_slot(&mut s.pending_control, &mut s.pending_control_next)
+            }
+            #[cfg(all(not(feature = "small-ram"), any(feature = "ch573", feature = "ch592")))]
+            {
+                s.pending_control.take()
+            }
+        } {
             Some((enc.encrypt(3, pdu.as_bytes(), &mut out), None))
         } else {
             None

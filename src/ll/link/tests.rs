@@ -4429,6 +4429,7 @@ fn a_second_host_update_during_the_procedure_is_disallowed() {
     );
 }
 
+#[cfg(any(feature = "small-ram", not(any(feature = "ch573", feature = "ch592"))))]
 #[test]
 fn second_control_pdu_queues_without_backpressure() {
     let mut h = Harness::new();
