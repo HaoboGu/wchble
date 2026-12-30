@@ -14,9 +14,7 @@ long-run = []
 # driver is provided by this example and seeded from measured ADC noise.
 secure = [
     "trouble-host/security",
-    "dep:embassy-crypto",
     "dep:embassy-crypto-rustcrypto",
-    "dep:embassy-time-driver",
     "dep:wchble-trouble",
     "wchble-trouble/time-driver",
     "wchble-trouble/rng",
@@ -42,7 +40,6 @@ pp = []
 cp = [
     "trouble-host/central",
     "trouble-host/scan",
-    "dep:embassy-time-driver",
     "dep:wchble-trouble",
     "wchble-trouble/time-driver",
 ]
@@ -92,10 +89,8 @@ trouble-host = { path = "../../../trouble/host", default-features = false, featu
 embassy-sync = { version = "0.8", default-features = false }
 embassy-futures = "0.1"
 embassy-time = { version = "0.5", default-features = false, features = ["tick-hz-1_000_000"] }
-embassy-time-driver = { version = "0.2", optional = true }
 heapless = "0.9"
 # Same pinned Embassy revision as the local Trouble checkout (bt-hci 0.11).
-embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
 embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true, features = [
     "embassy-crypto-aes128-ecb",
     "embassy-crypto-aes128-cmac",

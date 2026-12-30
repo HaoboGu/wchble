@@ -10,9 +10,6 @@
 // Registers the low-stack P-256 ECDH driver with embassy-crypto.
 #[cfg(feature = "secure")]
 extern crate p256_min as _;
-// Registers the CH582 AES-128 ECB/CMAC drivers with embassy-crypto.
-#[cfg(feature = "secure")]
-use wchble_trouble as _;
 use ch5xx_hal as hal;
 use core::cell::Cell;
 use core::future::Future;

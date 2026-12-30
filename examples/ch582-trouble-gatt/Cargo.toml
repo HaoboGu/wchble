@@ -18,7 +18,6 @@ long-run = []
 # example and seeded from measured ADC noise.
 secure = [
     "trouble-host/security",
-    "dep:embassy-crypto",
     "dep:p256-min",
     "wchble-trouble/rng",
     "wchble-trouble/aes-ch583",
@@ -72,13 +71,9 @@ embassy-futures = "0.1"
 embassy-time = { version = "0.5", default-features = false, features = [
     "tick-hz-1_000_000",
 ] }
-embassy-time-driver = "0.2"
-critical-section = "1.2"
 heapless = "0.9"
-# Same pinned Embassy revision as the local Trouble checkout (bt-hci 0.11).
-embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
 # P-256 ECDH uses the low-stack p256-min ladder backend. AES-128 ECB/CMAC is
-# supplied by the example's CH583 hardware adapter (src/aes_crypto.rs).
+# supplied by wchble-trouble's CH583 hardware adapter.
 p256-min = { path = "../../crates/p256-min", features = ["embassy-crypto"], optional = true }
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]

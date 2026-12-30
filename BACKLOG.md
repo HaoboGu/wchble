@@ -418,7 +418,11 @@ items is in [BACKLOG.md at `2d23a3c`](https://github.com/ch32-rs/wchble/blob/2d2
   encrypted HID keyboard.
 - **CH592:** RF smoke; connect-only peripheral (with residuals); LE 1M Trouble
   GATT (PR #67); extended scan + periodic sync (PR #70).
-- **CH582M:** Trouble GATT vs BlueZ (PR #68); CH583M unverified.
+- **CH582M:** Trouble GATT vs BlueZ (PR #68); LE 2M / LESC bonding / RPA & FAL /
+  251 B DLE / CSA #2 (PR #74); 1M/2M DTM, ext/periodic adv & scan/sync (PR #75);
+  Central GATT (PR #76); Peripheral HID keyboard (PR #78); 2-slot control FIFO
+  & `.highcode` `respond()` (PR #81); 1P+1C `SRAM-limited` (PR #79); CH583M
+  validation deferred.
 - **CH573:** RF smoke; Observer; P3b SCAN_REQ; P4 single-hold; P5 Trouble
   GATT (paused).
 - **Issue #9:** A1/A2/B1–B5/B7–B10 closed; B6/B6b residues are active above.

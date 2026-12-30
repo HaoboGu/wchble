@@ -106,12 +106,10 @@ name = "ch585-hid-keyboard"
 version = "0.1.0"
 dependencies = [
  "ch5xx-hal",
- "embassy-crypto",
  "embassy-crypto-rustcrypto",
  "embassy-futures",
  "embassy-sync",
  "embassy-time",
- "embassy-time-driver",
  "heapless",
  "panic-halt",
  "portable-atomic",
