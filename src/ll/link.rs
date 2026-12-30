@@ -2894,6 +2894,7 @@ pub unsafe fn step_budget<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: I
     unsafe { step_inner(s, host, radio, clock, rx, tx, budget) }
 }
 
+#[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: InstantUs>(
     s: &mut Session<E>,
