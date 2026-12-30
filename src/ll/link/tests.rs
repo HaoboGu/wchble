@@ -4428,3 +4428,25 @@ fn a_second_host_update_during_the_procedure_is_disallowed() {
         Some((0x0c, p.interval, p.latency, p.timeout))
     );
 }
+
+#[test]
+fn second_control_pdu_queues_without_backpressure() {
+    let mut h = Harness::new();
+    let first = ControlPdu::unknown(0xfe);
+    let second = ControlPdu::unknown(0xfd);
+    h.session.push_control(first);
+    assert!(h.session.has_control_room());
+    h.session.push_control(second);
+    assert!(!h.session.has_control_room());
+
+    assert_eq!(
+        h.session.pop_control().unwrap().as_bytes(),
+        first.as_bytes()
+    );
+    assert!(h.session.has_control_room());
+    assert_eq!(
+        h.session.pop_control().unwrap().as_bytes(),
+        second.as_bytes()
+    );
+    assert!(h.session.pop_control().is_none());
+}
