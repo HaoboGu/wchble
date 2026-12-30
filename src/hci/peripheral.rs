@@ -22,6 +22,15 @@ fn reached(now: u32, target: u32) -> bool {
     now.wrapping_sub(target) < 0x8000_0000
 }
 
+#[inline(always)]
+fn earlier(a: u32, b: u32) -> u32 {
+    if reached(a, b) {
+        b
+    } else {
+        a
+    }
+}
+
 use super::connection::{ConnectionInfo, RadioRequest};
 use super::controller::SoftController;
 use super::link::{AesFromKey, LinkExtras, RunnerHost};
@@ -97,7 +106,9 @@ pub enum PeripheralState {
 pub enum PeripheralOutcome {
     /// Configured `duration_us` elapsed cleanly and the radio was stopped.
     BudgetElapsed,
-    /// Radio failed to stop cleanly or failed to build a scan response PDU.
+    /// Failed to build a scan response PDU; the radio was stopped cleanly.
+    BuildScanRspFailed,
+    /// Radio failed to stop cleanly.
     RadioFault,
 }
 
@@ -119,6 +130,7 @@ pub enum PeripheralEvent {
     AdvRxIgnored,
     ScanReqAllowed,
     ScanRspSent(Response),
+    ScanRspLate,
     ScanRspErr,
     ConnectIndSeen,
     ConnectAdmitted {
@@ -155,6 +167,10 @@ pub struct PeripheralConfig {
     pub adv_capture_timeout_us: u32,
     /// Idle slice duration when advertising is disabled.
     pub disabled_idle_us: u32,
+    /// Request an owner-initiated LL_TERMINATE_IND before `duration_us` expires.
+    pub terminate_before_budget: bool,
+    /// Maximum random advertising interval jitter in microseconds (`0` disables).
+    pub adv_jitter_us: u32,
 }
 
 impl PeripheralConfig {
@@ -166,12 +182,33 @@ impl PeripheralConfig {
             adv_rx_window_us: 600,
             adv_capture_timeout_us: 700,
             disabled_idle_us: 5_000,
+            terminate_before_budget: true,
+            adv_jitter_us: 10_000,
         }
     }
 
     /// Set a finite run budget in microseconds.
     pub const fn with_duration_us(mut self, duration_us: u32) -> Self {
         self.duration_us = Some(duration_us);
+        self
+    }
+
+    /// Control whether `PeripheralRunner` initiates `LL_TERMINATE_IND` before
+    /// the finite run budget expires.
+    pub const fn with_terminate_before_budget(mut self, enabled: bool) -> Self {
+        self.terminate_before_budget = enabled;
+        self
+    }
+
+    /// Set the maximum random advertising interval jitter in microseconds.
+    pub const fn with_adv_jitter_us(mut self, jitter_us: u32) -> Self {
+        self.adv_jitter_us = jitter_us;
+        self
+    }
+
+    /// Set the idle slice duration when advertising is disabled.
+    pub const fn with_disabled_idle_us(mut self, disabled_idle_us: u32) -> Self {
+        self.disabled_idle_us = disabled_idle_us;
         self
     }
 }
@@ -286,7 +323,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
             .duration_us
             .map(|budget| clock.now_us().wrapping_add(budget));
         let outcome = self.advertise(radio, clock, idle, extras, &config, finish);
-        if outcome == PeripheralOutcome::BudgetElapsed && !radio.stop(clock) {
+        if outcome != PeripheralOutcome::RadioFault && !radio.stop(clock) {
             idle.on_event(PeripheralEvent::RadioFault);
             return PeripheralOutcome::RadioFault;
         }
@@ -331,20 +368,24 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                 }
             }
             idle.on_adv_tick(soft);
-            soft.poll_privacy(clock.now_us());
+            if soft.adv_enabled() {
+                soft.poll_privacy(clock.now_us());
+            }
             let Some(adv_len) = soft.build_adv_pdu(&mut self.resources.adv.0) else {
                 let until = clock.now_us().wrapping_add(config.disabled_idle_us);
+                let until = finish.map_or(until, |f| earlier(f, until));
                 idle.on_idle(soft, until, None);
                 continue;
             };
             let Some(rsp_len) = soft.ll.adv.build_scan_rsp(&mut self.resources.rsp.0) else {
                 idle.on_event(PeripheralEvent::BuildScanRspFailed);
-                return PeripheralOutcome::RadioFault;
+                return PeripheralOutcome::BuildScanRspFailed;
             };
             let channel_map = soft.ll.adv.channel_map;
             let event_start = clock.now_us();
             radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
             radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
+            let mut connected = false;
             for channel in [37u8, 38, 39] {
                 if channel_map & (1 << (channel - 37)) == 0 {
                     continue;
@@ -371,21 +412,31 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                         idle.on_event(PeripheralEvent::State(PeripheralState::Advertising));
                         radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
                         radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
+                        connected = true;
                         break;
                     }
                 }
+            }
+            if connected {
+                continue;
             }
             rng ^= rng << 13;
             rng ^= rng >> 17;
             rng ^= rng << 5;
             // SAFETY: `init_in_place` always initializes `soft`.
             let soft = unsafe { self.resources.soft.assume_init_mut() };
-            let interval_us = soft.adv_interval_us() + rng % 10_001;
+            let jitter = if config.adv_jitter_us == 0 {
+                0
+            } else {
+                rng % (config.adv_jitter_us + 1)
+            };
+            let interval_us = soft.adv_interval_us() + jitter;
             let next = event_start.wrapping_add(interval_us);
             while !reached(clock.now_us(), next)
                 && finish.is_none_or(|f| !reached(clock.now_us(), f))
             {
-                idle.on_idle(soft, next, None);
+                let idle_until = finish.map_or(next, |f| earlier(f, next));
+                idle.on_idle(soft, idle_until, None);
                 if !soft.adv_enabled() {
                     break;
                 }
@@ -394,6 +445,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
         PeripheralOutcome::BudgetElapsed
     }
 
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn advertise_on_channel<R, C, I, E>(
@@ -474,6 +526,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                 // SAFETY: `rsp` is owned by `self.resources` and unchanged.
                 match unsafe { radio.respond(clock, &self.resources.rsp.0[..rsp_len], start) } {
                     Ok(resp) => idle.on_event(PeripheralEvent::ScanRspSent(resp)),
+                    Err(crate::Error::Late) => idle.on_event(PeripheralEvent::ScanRspLate),
                     Err(_) => idle.on_event(PeripheralEvent::ScanRspErr),
                 }
             }
@@ -567,14 +620,23 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
         radio.set_aa_crc(params.access_addr, params.crc_init);
         idle.on_event(PeripheralEvent::State(PeripheralState::Connected));
 
-        let schedule = finish.map(|finish_us| {
-            let budget = if reached(began, finish_us) {
-                0
-            } else {
-                finish_us.wrapping_sub(began)
-            };
-            link::budget_schedule(began, budget, params.timeout, params.interval)
-        });
+        let schedule = if config.terminate_before_budget {
+            finish.map(|finish_us| {
+                let budget = if reached(began, finish_us) {
+                    0
+                } else {
+                    finish_us.wrapping_sub(began)
+                };
+                link::budget_schedule(began, budget, params.timeout, params.interval)
+            })
+        } else {
+            None
+        };
+        let step_finish = if config.terminate_before_budget {
+            schedule.map(|(_, sf)| sf)
+        } else {
+            finish
+        };
         let mut terminating = false;
 
         let ok = loop {
@@ -594,7 +656,7 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                     clock,
                     &mut self.resources.rx,
                     &mut self.resources.tx,
-                    schedule.map(|(_, step_finish)| step_finish),
+                    step_finish,
                 )
             };
             match control {
@@ -610,7 +672,9 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
                 }
                 Control::Closed(_) | Control::Reset => break true,
                 Control::Finish => {
-                    if !link::close_session(&mut host, radio, clock, &*session, 0x16) {
+                    if config.terminate_before_budget
+                        && !link::close_session(&mut host, radio, clock, &*session, 0x16)
+                    {
                         idle.on_event(PeripheralEvent::RadioFault);
                         break false;
                     }
@@ -645,7 +709,7 @@ enum AdvRx {
     Fault,
 }
 
-#[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+#[cfg_attr(highcode_adv, link_section = ".highcode")]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn receive_adv<R, C, I, E>(
@@ -727,6 +791,9 @@ unsafe fn init_session<A: AesFromKey>(
         enc_rsp_random,
         local_features,
     ));
+    if let Some((octets, time)) = soft.suggested_data_length_explicit() {
+        (&mut *session).set_suggested_data_length(octets, time);
+    }
 }
 
 #[inline(never)]
@@ -1034,5 +1101,27 @@ mod tests {
         let completed = pump_and_poll(resources.soft_mut(), fut.as_mut(), &clock, 20_000, 2_000, 4);
         assert!(completed);
         assert_eq!(polls, 4);
+    }
+
+    #[test]
+    fn earlier_picks_earliest_across_wrap() {
+        assert_eq!(earlier(10, 20), 10);
+        assert_eq!(earlier(20, 10), 10);
+        assert_eq!(earlier(u32::MAX - 5, 5), u32::MAX - 5);
+        assert_eq!(earlier(5, u32::MAX - 5), u32::MAX - 5);
+    }
+
+    #[test]
+    fn peripheral_config_builders_set_parity_options() {
+        let cfg = PeripheralConfig::new([1; 8])
+            .with_duration_us(50_000)
+            .with_terminate_before_budget(false)
+            .with_adv_jitter_us(0)
+            .with_disabled_idle_us(3_000);
+        assert_eq!(cfg.local_features, [1; 8]);
+        assert_eq!(cfg.duration_us, Some(50_000));
+        assert!(!cfg.terminate_before_budget);
+        assert_eq!(cfg.adv_jitter_us, 0);
+        assert_eq!(cfg.disabled_idle_us, 3_000);
     }
 }

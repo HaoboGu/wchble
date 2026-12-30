@@ -85,6 +85,9 @@ small-ram = []
 # Keep the small HCI rings while placing the LL/RF/HCI response path in
 # `.highcode` RAM. CH582/CH583 only; other small-RAM builds stay unchanged.
 small-ram-highcode = ["small-ram"]
+# Also place `receive_adv` in `.highcode` SRAM on CH582/CH583 when SRAM
+# headroom permits (e.g. `ch582-hid-keyboard` with `hci-packet-128`).
+small-ram-highcode-adv = ["small-ram-highcode"]
 # Opt into 128-byte HCI packets. CH573 with `small-ram` selects this ceiling
 # automatically; other small-RAM builds retain the 255-byte default.
 hci-packet-128 = []
