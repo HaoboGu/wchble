@@ -17,6 +17,7 @@ secure = [
     "dep:p256-min",
     "wchble-trouble/rng",
     "wchble-trouble/aes-ch583",
+    "wchble-trouble/client-att",
 ]
 # Acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
 # and never part of a product image: it lets any peer in range erase bonds.

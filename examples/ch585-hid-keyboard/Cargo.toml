@@ -16,6 +16,7 @@ secure = [
     "trouble-host/security",
     "dep:embassy-crypto-rustcrypto",
     "wchble-trouble/rng",
+    "wchble-trouble/client-att",
 ]
 # S3 acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
 # and never part of a product image: it lets any peer in range erase bonds.

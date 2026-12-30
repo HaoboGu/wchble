@@ -13,6 +13,7 @@ secure = [
     "trouble-host/security",
     "dep:embassy-crypto-rustcrypto",
     "wchble-trouble/rng",
+    "wchble-trouble/client-att",
 ]
 accept-control = ["secure"]
 bond-fault = ["accept-control", "wchble/storage-fault"]

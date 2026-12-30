@@ -12,6 +12,7 @@ secure = [
     "trouble-host/security",
     "dep:embassy-crypto-rustcrypto",
     "wchble-trouble/rng",
+    "wchble-trouble/client-att",
 ]
 privacy = ["secure"]
 # One-shot acceptance image: 360 s, 5 s RPA, storage-fault injection.

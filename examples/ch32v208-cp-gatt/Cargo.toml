@@ -12,12 +12,13 @@ secure = [
     "trouble-host/security",
     "dep:embassy-crypto-rustcrypto",
     "wchble-trouble/rng",
+    "wchble-trouble/client-att",
 ]
 privacy = ["secure"]
 # One-shot acceptance image: 360 s, 5 s RPA, storage-fault injection.
 acceptance = ["secure", "wchble/storage-fault"]
 # D1 HOGP central against a real HID device. Reuses the dual-role Host.
-hogp = ["privacy", "wchble/hogp"]
+hogp = ["privacy", "wchble/hogp", "wchble-trouble/hogp"]
 # X3.5b: one Peripheral link plus three Central links (MAX_LINKS=4).
 multi-link = ["wchble/multi-link"]
 

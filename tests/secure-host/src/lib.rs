@@ -59,8 +59,7 @@ mod rng {
 mod bond;
 
 #[cfg(feature = "secure")]
-#[path = "../../../examples/ch585-trouble-gatt/src/client_att.rs"]
-mod client_att;
+use wchble_trouble::client_att;
 
 #[cfg(feature = "secure")]
 #[path = "../../../examples/ch585-trouble-gatt/src/host.rs"]

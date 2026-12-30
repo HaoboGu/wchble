@@ -3,7 +3,7 @@
 //! Trouble keeps a bonded peer's table in RAM across a disconnect, but not
 //! across a reboot. This module keeps a per-peer shadow, restores it after the
 //! Host has allocated the connection's table slot, and hands snapshots to the
-//! RF owner for persistence through [`crate::bond::signals`]'s flush path.
+//! RF owner for persistence through the example bond flush path.
 
 use core::cell::Cell;
 
@@ -32,7 +32,7 @@ pub fn set_boot_records(list: &[ClientAttRecord]) {
     }
 }
 
-/// Records loaded at boot, for [`crate::host::run`].
+/// Records loaded at boot, for the Host task.
 pub fn boot_records() -> &'static [ClientAttRecord] {
     // SAFETY: written once at boot before the Host is polled, then read-only.
     unsafe {
@@ -98,6 +98,7 @@ pub fn set(index: usize, value: u32) {
     }
 }
 
+#[allow(dead_code)]
 pub fn value(index: usize) -> u32 {
     word(index)
 }
@@ -211,6 +212,7 @@ pub fn restore<M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX:
 ///
 /// `discard_pending` only drops the queued copy; the shadow itself would
 /// otherwise resurrect the deleted peers on the next bonded CCCD snapshot.
+#[allow(dead_code)]
 pub fn clear_shadow(shadow: &mut ClientAttSnapshot) {
     shadow.clear();
     set(STAT_SHADOW_RECORDS, 0);
