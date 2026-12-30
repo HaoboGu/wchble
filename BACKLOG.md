@@ -1,6 +1,6 @@
 # wchble BLE bring-up backlog
 
-Updated 2026-12-28. Open checkboxes here are **active product-readiness
+Updated 2026-12-30. Open checkboxes here are **active product-readiness
 gates only**. Deferred, hardware-blocked and non-blocking follow-ups live in
 [Deferred / Parked](#deferred--parked) without open checkboxes. Do not retry
 away failures or retroactively change archived results. Stage status follows
@@ -72,10 +72,26 @@ that probe now maps to CH585.
     Trouble-Host 1P+1C / Central HOGP was measured at `16,329 B` static
     `.data+.bss` + `>16,976 B` stack (`>33.3 KiB > 32 KiB` SRAM) and is gated
     off as `SRAM-limited` on CH582.
-  - **Backpressure & RF timing (PR #81):** Added a 2-slot `Session::pending_control`
+  - **Backpressure & RF timing (PR #81, PR #92):** Added a 2-slot `Session::pending_control`
     FIFO (for `small-ram` and larger chips) plus `.highcode` zero-copy `respond()`
     and `wchble opt-level = 3` in `ch582-trouble-gatt`, cutting BlueZ `DUP`/`RETX`
     by 50% (`280 -> 140`, `284 -> 142`) and eliminating `LLID=3` `RX_BACKPRESSURE`.
+    PR #92 ported the `T_IFS` hot-path and SRAM optimizations (`pending_enc` merge,
+    direct ACL staging, `small-ram-highcode`, DataFlash outlining + RAII guard) and
+    passed on `ch582-trouble-gatt`: against Linux BlueZ on `main` (`70ed723`,
+    `privacy,long-run`, ELF SHA-256
+    `89b2ce2b5804ba77b951d9b2362e7dd0eadc015bab34ddfbd89241b0dc8763fd`), 10/10
+    encrypted bonded reconnects (`_ebss = 0x2000468c`, `14,708 B` static stack
+    gap, `12,272 B` peak stack, `2,436 B` headroom, `TX_LATE = 1`, `SUPV = 0`,
+    `BRIDGE_FAIL = 0`, `errors = 0`, `1,514` events); and on PR #92 pre-merge
+    commits, a 30-minute sustained encrypted run (`8117daa`, `privacy,long-run-1800`,
+    `_ebss = 0x20004734`, `14,540 B` static stack gap, `12,240 B` peak stack,
+    `2,300 B` headroom, `1,800.0 s`, 44,348 events, `SUPV = 0`, `errors = 0`;
+    `TX_LATE` and ELF hash not separately recorded) plus dual-CH582 supervision-timeout
+    recovery (peripheral walk-away and central peer-vanish, with BlueZ GATT
+    reconnect verifying peripheral recovery). Remaining for CH582M `prod-ready`: a
+    second peer device (macOS/Android/iOS), the library-wide Issue #9 TX timeout
+    quiescence audit, and optional `TX_LATE = 0` / 1M & 2M air `T_IFS` calibration.
   - **CH583M:** Shares the `ch583` backend and identical `LIBCH58xBLE.a`;
     separate CH583M board validation is deferred. Remaining CH582M gates are
     below.
@@ -112,12 +128,12 @@ CH32V208.
   unit tests. Record a controlled silent-peer (or withheld-ACK) run that
   expires supervision, reports the Host reason, recovers advertising, and
   restores a subsequent connection. Evidence of terminate-path closes does
-  not close this gate.
+  not close this gate. (CH582M verified both peripheral walk-away and central
+  peer-vanish in PR #92; still open for CH585 and CH32V208.)
 - [ ] **≥30-minute sustained long-run stability.** Longest recorded CH585 hold
-  in backlog evidence is 360 s; CH582M longest hold is 275.6 s. Need a finite
-  long-run image (≥30 minutes suggested) with measured client hold/traffic,
-  firmware timing, supervision/late/error counters, reconnect and safe
-  recovery. Building a long-budget image is not on-device acceptance.
+  in backlog evidence is 360 s; CH582M passed `1,800.0 s` (`long-run-1800`,
+  44,348 events, `SUPV = 0`, `errors = 0`, `12,240 B` peak stack) against
+  BlueZ in PR #92; still open for CH585 and CH32V208.
 
 ### CH585 Central & Dual-role (HOGP)
 
@@ -195,14 +211,16 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 
 ### CH582M (CH583M deferred)
 
-- [ ] **CH582M `TX_LATE = 0` / air T_IFS calibration, intermittent disconnect
-  timeouts, second peer type, and ≥30-minute long run.** PR #81 halved BlueZ
-  `DUP`/`RETX` (-50%) and eliminated `LLID=3` `RX_BACKPRESSURE` via a 2-slot
-  control FIFO + `.highcode` `respond()`. Remaining: nRF Sniffer 1M/2M `T_IFS`
-  calibration and `TX_LATE = 0` convergence, root cause of intermittent
-  disconnect timeouts, a second peer type (Mac/Android), and a ≥30-minute long
-  run. (Separate CH583M board validation is deferred; it shares the `ch583`
-  backend.)
+- [ ] **CH582M second peer type and optional `TX_LATE = 0` / air `T_IFS`
+  calibration.** `main` (`70ed723`, ELF SHA-256 `89b2ce2b...`) verified 10/10
+  bonded reconnects (`TX_LATE = 1`, `SUPV = 0`, `errors = 0`, `1,514` events),
+  and PR #92 pre-merge runs verified the 30-minute (`1,800.0 s`, `SUPV = 0`,
+  `errors = 0`) sustained encrypted run against Linux BlueZ (`8117daa`) and
+  dual-board supervision-timeout recovery. Remaining CH582M-specific items: a
+  second peer type (macOS/Android/iOS) and optional `TX_LATE = 0` / nRF Sniffer
+  1M & 2M air `T_IFS` calibration (Issue #9 TX timeout quiescence is tracked
+  library-wide; separate CH583M board validation is deferred as it shares the
+  `ch583` backend).
 - [x] **CH582M Stage 3B (Peripheral HID & 1P+1C/HOGP evaluation).** Peripheral
   HID (`examples/ch582-hid-keyboard`, PR #78) is board-verified against BlueZ
   (`16,359 B` stack gap with `privacy`, `20,611 B` unencrypted). `dual-link`
