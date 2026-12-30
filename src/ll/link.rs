@@ -1438,7 +1438,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             // only airtime fact available (§4.5.1).
             let first = !s.conn.established();
             if !s.conn.on_rx_anchor_crc(packet.end, packet.air_len) {
-                #[cfg(any(feature = "ch583", test))]
+                #[cfg(any(ll_extended_trace, test))]
                 host.trace(
                     clock.now_us(),
                     3,
@@ -1467,7 +1467,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 if !radio.stop(clock) {
                     return EventEnd::Stopped;
                 }
-                #[cfg(any(feature = "ch583", test))]
+                #[cfg(any(ll_extended_trace, test))]
                 host.trace(
                     clock.now_us(),
                     3,
@@ -1491,7 +1491,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 .wrapping_sub(radio.rx_done_lag_us(packet.air_len));
             // SAFETY: forwarded from this unsafe entry point's caller.
             let result = unsafe { transmit(radio, clock, host, &tx.0[..frame_len], tx_end) };
-            #[cfg(any(feature = "ch583", test))]
+            #[cfg(any(ll_extended_trace, test))]
             host.trace(
                 clock.now_us(),
                 3,
@@ -1896,7 +1896,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
         let tx_header = u32::from(tx.0[0]);
         // The CH582 fixture decodes these extra bits in its SRAM snapshot.
         // Keep the other backends' trace work and format unchanged.
-        let tx_trace = if cfg!(any(feature = "ch583", test)) {
+        let tx_trace = if cfg!(any(ll_extended_trace, test)) {
             tx_header | (1 << 8) | (u32::from(sent) << 9)
         } else {
             tx_header

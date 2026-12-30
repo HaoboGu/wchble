@@ -1,8 +1,7 @@
 //! Pure BLE RF timing / channel helpers (no MMIO).
 //!
-//! Frequency mapping is Core-spec and shared across families. TX window formulas
-//! below are the **CH32V208 open `wch_rf`** versions — CH585 uses a different
-//! countdown encoding; do not call these from a CH5xx `FamilyHw` blindly.
+//! Frequency mapping is Core-spec and shared across families. The half-µs
+//! TX/RX window formulas below are shared by `ch32v208`, `ch585`, and `ch592`.
 
 use crate::rf::PhyMode;
 
@@ -31,12 +30,12 @@ pub const fn lo_inject_khz(phy: PhyMode) -> u16 {
     }
 }
 
-/// Open `BLE_SetPHYTxMode` LLE+0x64 TX busy window (half-µs) for V208.
+/// LLE+0x64 TX busy window (half-µs) shared by `ch32v208`, `ch585`, and `ch592`.
 ///
 /// `payload_len` is the PDU length byte (`frame[1]`), not including the 2-byte
 /// header.
 #[inline]
-pub const fn v208_tx_window_half_us(phy: PhyMode, payload_len: u8) -> u32 {
+pub const fn tx_window_half_us(phy: PhyMode, payload_len: u8) -> u32 {
     let len = payload_len as u32;
     match phy {
         PhyMode::Rate2m => 8 * (len + 11) + 316,
@@ -46,9 +45,9 @@ pub const fn v208_tx_window_half_us(phy: PhyMode, payload_len: u8) -> u32 {
     }
 }
 
-/// Post-address-capture RX reload window (half-µs) from open `wch_rf_bb_isr`.
+/// Post-address-capture RX reload window (half-µs) shared by `ch32v208`, `ch585`, and `ch592`.
 #[inline]
-pub const fn v208_rx_capture_reload_half_us(phy: PhyMode) -> u32 {
+pub const fn rx_capture_reload_half_us(phy: PhyMode) -> u32 {
     match phy {
         PhyMode::Rate2m => 8 * (255 + 5) + 60,
         PhyMode::RateCodedS2 | PhyMode::RateCodedS8 => (255 + 4) * 128 + 868,
@@ -71,8 +70,8 @@ mod tests {
     }
 
     #[test]
-    fn v208_1m_tx_window_matches_open_vector() {
+    fn tx_window_1m_matches_open_vector() {
         // payload 31 → 16*(41)+316 = 972
-        assert_eq!(v208_tx_window_half_us(PhyMode::Rate1m, 31), 972);
+        assert_eq!(tx_window_half_us(PhyMode::Rate1m, 31), 972);
     }
 }

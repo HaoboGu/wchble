@@ -90,8 +90,6 @@ multi-link = []
 # Two concurrent links (1 peripheral + 1 central) while keeping `small-ram`
 # ring depths and Flash-resident `.highcode`.
 dual-link = []
-# PHY scheduler helpers (can be used without full controller).
-phy = []
 # Host-side HID-over-GATT report-map parsing (chip independent).
 hogp = []
 # Test-only: let the storage layer inject a truncated program.
@@ -103,4 +101,4 @@ path = "src/lib.rs"
 
 [package.metadata.docs.rs]
 default-target = "riscv32imac-unknown-none-elf"
-features = ["ch32v208", "controller", "phy"]
+features = ["ch32v208", "controller"]

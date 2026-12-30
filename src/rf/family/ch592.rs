@@ -32,7 +32,7 @@ use crate::rf::family::caps::FamilyCaps;
 use crate::rf::family::tables::{BbDevInit, Certainty, LleDevInit, RegInit, RfendInit};
 use crate::rf::isr::IsrState;
 use crate::rf::regs::{self, autocfg, bb, bb_irq, lle, rfend};
-use crate::rf::timing::{v208_rx_capture_reload_half_us, v208_tx_window_half_us};
+use crate::rf::timing::{rx_capture_reload_half_us, tx_window_half_us};
 use crate::rf::txrx::{tx_frame_valid, DmaBuf, MAX_PDU, RX_DMA_MIN};
 use crate::rf::{Channel, PhyMode, Radio, Response, RfCallback, RfEvent};
 use crate::time::InstantUs;
@@ -498,7 +498,7 @@ impl Ch592Radio {
     ///
     /// Vendor phy numbering is inverted relative to [`PhyMode`]: mode `1` is
     /// 2M, everything else is 1M. The LLE window formulas are identical to the
-    /// open V208 ones (`v208_tx_window_half_us`).
+    /// open V208 ones (`tx_window_half_us`).
     ///
     /// The `LLE+0x0C` guard toggle around the `IRQSTAT` arm-clear is not
     /// optional: on silicon the `0x20000` bit only clears with **bit 17** of
@@ -524,7 +524,7 @@ impl Ch592Radio {
     /// Vendor `BLE_SetPHYRxMode` (also computes the post-capture reload).
     fn set_phy_rx_mode(&mut self, mode: PhyMode, rx_max_len: u16) {
         let is_2m = matches!(mode, PhyMode::Rate2m);
-        self.rx_reload_half_us = v208_rx_capture_reload_half_us(mode);
+        self.rx_reload_half_us = rx_capture_reload_half_us(mode);
         let _ = rx_max_len;
         unsafe {
             if is_2m {
@@ -576,10 +576,9 @@ impl Ch592Radio {
         if clock.now_us().wrapping_sub(ifs) as i32 >= 0 {
             return Err(Error::Late);
         }
-        let tx_window = v208_tx_window_half_us(self.phy_tx, frame[1]);
+        let tx_window = tx_window_half_us(self.phy_tx, frame[1]);
         // The vendor passes the length octet plus four to BLE_SetPHYTxMode.
-        let margin =
-            v208_tx_window_half_us(self.phy_tx, 4) - v208_tx_window_half_us(self.phy_tx, 0);
+        let margin = tx_window_half_us(self.phy_tx, 4) - tx_window_half_us(self.phy_tx, 0);
         let window = tx_window + margin;
         let ptr = frame.as_ptr() as u32;
         unsafe {
@@ -722,7 +721,7 @@ ch58x_common! {
 
         self.set_phy_tx_mode(
             self.phy_tx,
-            v208_tx_window_half_us(self.phy_tx, frame[1]),
+            tx_window_half_us(self.phy_tx, frame[1]),
             0,
         );
         let hw_window = unsafe { regs::read(LLE_BASE, lle::WINDOW) };
