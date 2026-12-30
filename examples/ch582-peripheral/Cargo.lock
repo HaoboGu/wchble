@@ -80,11 +80,9 @@ name = "ch582-peripheral"
 version = "0.1.0"
 dependencies = [
  "ch5xx-hal",
- "critical-section",
  "embassy-futures",
  "embassy-sync",
  "embassy-time",
- "embassy-time-driver",
  "panic-halt",
  "portable-atomic",
  "qingke-rt",

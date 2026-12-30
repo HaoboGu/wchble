@@ -38,6 +38,17 @@ jobs:
           FEATURES: ${{ matrix.features }}
         run: cargo test --locked --lib --features "$FEATURES"
 
+  wchble-trouble:
+    name: Host crate (wchble-trouble)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test wchble-trouble
+        run: cargo test --locked --manifest-path crates/wchble-trouble/Cargo.toml --lib --features aes-ch583,rng,time-driver
+
   host-fixtures:
     name: Host fixture (${{ matrix.fixture }}${{ matrix.features && format(' / {0}', matrix.features) || '' }})
     runs-on: ubuntu-24.04

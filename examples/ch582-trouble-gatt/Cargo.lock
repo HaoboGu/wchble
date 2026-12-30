@@ -80,12 +80,9 @@ name = "ch582-trouble-gatt"
 version = "0.1.0"
 dependencies = [
  "ch5xx-hal",
- "critical-section",
- "embassy-crypto",
  "embassy-futures",
  "embassy-sync",
  "embassy-time",
- "embassy-time-driver",
  "heapless",
  "p256-min",
  "panic-halt",

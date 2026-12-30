@@ -30,8 +30,9 @@ x2-periodic-beacon-2m = ["x2-periodic-beacon", "x2-ext-adv-beacon-2m"]
 # this example is seeded from measured ADC noise.
 secure = [
     "trouble-host/security",
-    "dep:embassy-crypto",
     "dep:embassy-crypto-rustcrypto",
+    "dep:wchble-trouble",
+    "wchble-trouble/rng",
 ]
 
 [dependencies]
@@ -42,6 +43,7 @@ ch32-hal = { path = "../../../ch32-hal", features = [
     "rt",
 ], default-features = false }
 wchble = { path = "../..", features = ["ch32v208", "controller"] }
+wchble-trouble = { path = "../../crates/wchble-trouble", optional = true }
 # crates.io 0.8.0 still pins bt-hci 0.10; use a sibling checkout of
 # embassy-rs/trouble (main, bt-hci 0.11) until crates.io catches up.
 trouble-host = { path = "../../../trouble/host", default-features = false, features = [
@@ -66,7 +68,6 @@ qingke-rt = "0.8"
 qingke = "0.8"
 static_cell = "2.1"
 # Same pinned Embassy revision as the local Trouble checkout.
-embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
 embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true, features = [
     "embassy-crypto-aes128-ecb",
     "embassy-crypto-aes128-cmac",

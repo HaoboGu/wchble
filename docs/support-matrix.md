@@ -82,7 +82,7 @@ Findings:
 | LE 2M connection | `absent` | `N/A` | `board-verified` (#74) | Deferred (shares `ch583`) | `board-verified` | `code` | `absent` | `board-verified` |
 | DLE / CSA #2 | `absent` | Unverified | `board-verified` (#74) | Deferred (shares `ch583`) | `board-verified` | Unverified | `absent` | `board-verified` |
 | Central role | `absent` | `absent` | `board-verified` (#76) | Deferred (shares `ch583`) | `board-verified` | Unverified | `absent` | `board-verified` |
-| Dual role / multi-link | `absent` | `absent` | `absent` (`SRAM-limited` for encrypted 1P+1C) | Deferred (shares `ch583`) | 1P+1C `board-verified`; 1P+3C `host-tested`, `peer-limited` | Not enabled | `absent` | 1P+1C `board-verified`; 1P+3C `SRAM-limited` |
+| Dual role / multi-link | `absent` | `absent` | `absent` (`SRAM-limited` for 1P+1C, #79) | Deferred (shares `ch583`) | 1P+1C `board-verified`; 1P+3C `host-tested`, `peer-limited` | Not enabled | `absent` | 1P+1C `board-verified`; 1P+3C `SRAM-limited` |
 | Extended / periodic advertising | `absent` | `N/A` | `board-verified` (#75) | Deferred (shares `ch583`) | `board-verified` | Unverified | `absent` | `board-verified` |
 | Extended scan / periodic sync | `absent` | `code` | `board-verified` (#75) | Deferred (shares `ch583`) | `board-verified` | `board-verified` (#70) | `absent` | `board-verified` |
 | HID / HOGP | `absent` | `absent` | Peripheral HID `board-verified` (#78); central HOGP `SRAM-limited` (#79) | Deferred (shares `ch583`) | Peripheral HID `board-verified`; central HOGP partial | `absent` | `absent` | Peripheral HID `board-verified`; central HOGP `code` |

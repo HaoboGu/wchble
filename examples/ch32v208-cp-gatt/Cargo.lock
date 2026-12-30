@@ -151,12 +151,10 @@ version = "0.1.0"
 dependencies = [
  "ch32-hal",
  "critical-section",
- "embassy-crypto",
  "embassy-crypto-rustcrypto",
  "embassy-futures",
  "embassy-sync",
  "embassy-time",
- "embassy-time-driver",
  "heapless",
  "panic-halt",
  "qingke",
@@ -1129,6 +1127,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wchble-trouble"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embassy-crypto",
+ "embassy-time-driver",
+ "wchble",
+]
+
+[[package]]
 name = "wnaf"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1166,12 +1174,3 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
-[[package]]
-name = "wchble-trouble"
-version = "0.1.0"
-dependencies = [
- "critical-section",
- "embassy-crypto",
- "embassy-time-driver",
- "wchble",
-]

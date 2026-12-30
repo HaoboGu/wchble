@@ -8,7 +8,7 @@ Previous status: 2026-12-27. The CH582M Trouble GATT peripheral passed BlueZ
 discovery, read/write/read-back, notification, reconnect, and a 275.644-second
 hold. Intermittent disconnect timeouts remain under investigation.
 nRF Sniffer confirmed normal disconnect ACK timing on CH582M. CH583M board
-validation remains open.
+validation is deferred (shares `ch583`).
 Previous status: 2026-12-25. CH592 rows updated on branch
 `ch592-p3-peripheral`, rebased onto `main` @ `f18131a`. Previous status:
 2026-12-22, `main` @ `23fd1c5`, after the RF smoke re-run on probe
@@ -177,9 +177,9 @@ connection. Coexistence must be tested separately.
    keeping 1M; the datasheets list only 2M/1M and no Coded board evidence exists.
    The old fall-through behaviour is removed.
 4. **CH582/CH583 hardware vs driver.** `src/rf/family/ch583.rs` now implements
-   the shared `LinkRadio`; CH582M P2 GATT passed with Linux BlueZ.
-   The backend accepts LE 1M. nRF Sniffer measured normal CH582M connection
-   exchanges. CH583M has no board evidence.
+   the shared `LinkRadio`; CH582M P2 GATT passed with Linux BlueZ (#68).
+   The backend accepts LE 1M and LE 2M (#74). nRF Sniffer measured normal
+   CH582M connection exchanges. CH583M board validation is deferred.
    Datasheet or vendor-library PHY claims do not establish driver support.
 5. **Official folder names.** `SYNC_ADV` demonstrates periodic advertising,
    not periodic advertising plus a connection. `Broadcaster` is

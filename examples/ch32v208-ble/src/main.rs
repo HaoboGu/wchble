@@ -170,7 +170,7 @@ use embassy_crypto_rustcrypto as _;
 #[cfg(feature = "secure")]
 mod bond_store;
 #[cfg(feature = "secure")]
-mod rng;
+use wchble_trouble::rng;
 
 /// Bonding and connection-update counters; the slot map is in README.md.
 #[cfg(feature = "secure")]

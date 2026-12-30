@@ -6,7 +6,7 @@ Embassy-style Bluetooth Low Energy layer for WCH MCUs, consumed by
 crate.
 
 HALs own clocks, NVIC, Embassy executor, and board bring-up. This crate owns
-the radio → soft PHY → link layer → soft HCI path that Trouble Host drives,
+the radio → link layer → soft HCI path that Trouble Host drives,
 mirroring how Embassy splits [`bt-hci`](https://github.com/embassy-rs/bt-hci) +
 [`trouble`](https://github.com/embassy-rs/trouble) from chip HALs.
 
@@ -16,8 +16,6 @@ Trouble Host          (in HAL examples / apps)
 wchble::hci
     ↕
 wchble::ll            # Rust link layer
-    ↕
-wchble::phy           # soft IFS / WFR
     ↕
 wchble::rf            # pure Rust MMIO radio HAL
     ↕
@@ -65,7 +63,6 @@ RF bring-up (`wch_rf`).
 | Path | Role |
 | --- | --- |
 | `src/rf` | L0 radio HAL |
-| `src/phy` | L1 schedule / IFS / WFR |
 | `src/ll` | L2 link layer |
 | `src/hci` | L3 soft HCI (`bt-hci` Controller) |
 | `examples/` | Flashable RF smoke + Trouble ADV examples |
