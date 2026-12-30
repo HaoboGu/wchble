@@ -21,7 +21,7 @@ use crate::rf::isr::IsrState;
 use crate::rf::regs::{
     self, autocfg, bb, bb_irq, lle, lle_cmd, lle_irq, lle_mode, rfctrl, rfend, rssi, rxcfg,
 };
-use crate::rf::timing::{self, v208_rx_capture_reload_half_us, v208_tx_window_half_us};
+use crate::rf::timing::{self, rx_capture_reload_half_us, tx_window_half_us};
 use crate::rf::txrx::{tx_frame_valid, DmaBuf, MAX_PDU, RX_DMA_MIN};
 use crate::rf::{Channel, LinkRadio, PhyMode, Radio, RfCallback, RfEvent, RxState};
 use crate::time::InstantUs;
@@ -232,7 +232,7 @@ impl Ch32v208Radio {
             }
             if self.isr.rx_armed && !self.isr.rx_captured {
                 self.isr.rx_captured = true;
-                let reload = v208_rx_capture_reload_half_us(self.phy_rx);
+                let reload = rx_capture_reload_half_us(self.phy_rx);
                 unsafe {
                     regs::write(LLE_BASE, lle::WINDOW, reload);
                 }
@@ -605,11 +605,7 @@ impl Ch32v208Radio {
         clock.delay_us(2);
         unsafe {
             regs::write(LLE_BASE, lle::IRQSTAT, lle_irq::CLEAR_ARM);
-            regs::write(
-                LLE_BASE,
-                lle::WINDOW,
-                v208_tx_window_half_us(mode, payload_len),
-            );
+            regs::write(LLE_BASE, lle::WINDOW, tx_window_half_us(mode, payload_len));
             regs::write(LLE_BASE, lle::GUARD, saved_guard);
         }
     }

@@ -33,7 +33,7 @@ use crate::rf::family::caps::FamilyCaps;
 use crate::rf::family::tables::{BbDevInit, Certainty, LleDevInit, RegInit, RfendInit};
 use crate::rf::isr::IsrState;
 use crate::rf::regs::{self, bb, bb_irq, lle, rfend};
-use crate::rf::timing::{v208_rx_capture_reload_half_us, v208_tx_window_half_us};
+use crate::rf::timing::{rx_capture_reload_half_us, tx_window_half_us};
 use crate::rf::txrx::{tx_frame_valid, DmaBuf, MAX_PDU, RX_DMA_MIN};
 use crate::rf::{Channel, PhyMode, Radio, RfCallback, RfEvent};
 use crate::storage::FlashError;
@@ -481,7 +481,7 @@ impl Ch585Radio {
     /// Vendor phy numbering: mode `1` is 2M, everything else takes the 1M
     /// branch; Coded is rejected by `set_phy`. CH585 computes
     /// `2*((len<<3) + adj + 0xEE)` / `2*((len<<2) + adj + 0xCA)`, identical to
-    /// [`v208_tx_window_half_us`] with a zero DTM adjustment byte.
+    /// [`tx_window_half_us`] with a zero DTM adjustment byte.
     #[cfg_attr(
         all(target_arch = "riscv32", not(feature = "small-ram")),
         link_section = ".highcode"
@@ -504,11 +504,7 @@ impl Ch585Radio {
             regs::write(LLE_BASE, lle::GUARD, saved & !lle5_irq::CLEAR_ARM);
             analog::fence_i();
             regs::write(LLE_BASE, lle::IRQSTAT, lle5_irq::CLEAR_ARM);
-            regs::write(
-                LLE_BASE,
-                lle::WINDOW,
-                v208_tx_window_half_us(phy, payload_len),
-            );
+            regs::write(LLE_BASE, lle::WINDOW, tx_window_half_us(phy, payload_len));
             regs::write(LLE_BASE, lle::GUARD, saved);
         }
     }
@@ -525,7 +521,7 @@ impl Ch585Radio {
         } else {
             PhyMode::Rate1m
         };
-        self.rx_reload_half_us = v208_rx_capture_reload_half_us(phy);
+        self.rx_reload_half_us = rx_capture_reload_half_us(phy);
         let _ = rx_max_len;
         unsafe {
             if is_2m {

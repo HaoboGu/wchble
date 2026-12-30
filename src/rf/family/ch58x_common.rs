@@ -39,7 +39,7 @@ macro_rules! ch58x_common {
                     rx_dma: ptr,
                     rx_dma_len: rx_dma.len(),
                     rx_active: ptr,
-                    rx_reload_half_us: v208_rx_capture_reload_half_us(PhyMode::Rate1m),
+                    rx_reload_half_us: rx_capture_reload_half_us(PhyMode::Rate1m),
                     tx_bounce: DmaBuf::zeroed(),
                 })
             }

@@ -4,12 +4,11 @@
 //! Open WCH BLE controller building blocks for `ch32-hal` / `ch5xx-hal`.
 //!
 //! This crate is an Embassy-style Bluetooth compatibility layer: HALs own
-//! clocks, NVIC, and Embassy executor wiring; `wchble` owns RF → PHY → LL →
+//! clocks, NVIC, and Embassy executor wiring; `wchble` owns RF → LL →
 //! soft HCI (`bt-hci`) for Trouble Host.
 //!
 //! Layers (bottom → top):
 //! - [`rf`] — MMIO radio HAL
-//! - [`phy`] — soft IFS / WFR policy
 //! - [`ll`] — link layer state machines
 //! - [`hci`] — soft HCI for Trouble (`controller` feature)
 
@@ -52,9 +51,6 @@ pub mod ota;
 pub mod rf;
 pub mod storage;
 pub mod time;
-
-#[cfg(feature = "phy")]
-pub mod phy;
 
 #[cfg(feature = "controller")]
 pub mod crypto;

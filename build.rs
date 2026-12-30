@@ -9,6 +9,7 @@ fn main() {
         "highcode_non_ch573",
         "highcode_tx_carveout",
         "control_fifo_2",
+        "ll_extended_trace",
     ] {
         println!("cargo::rustc-check-cfg=cfg({name})");
     }
@@ -38,5 +39,9 @@ fn main() {
 
     if small_ram || (!ch573 && !ch592) {
         println!("cargo::rustc-cfg=control_fifo_2");
+    }
+
+    if feature("CARGO_FEATURE_CH583") {
+        println!("cargo::rustc-cfg=ll_extended_trace");
     }
 }
