@@ -174,14 +174,7 @@ pub trait LinkTiming {
     fn schedule_phy(&mut self, update: PhyUpdate) -> Result<(), ConnError>;
 }
 
-#[cfg_attr(
-    all(
-        target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208"),
-        not(feature = "ch573")
-    ),
-    link_section = ".highcode"
-)]
+#[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
 pub(crate) fn le16(bytes: &[u8]) -> u16 {
     u16::from_le_bytes([bytes[0], bytes[1]])
 }
@@ -216,14 +209,7 @@ pub fn valid_access_address(aa: u32) -> bool {
     transitions <= 24 && upper_transitions >= 2
 }
 
-#[cfg_attr(
-    all(
-        target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208"),
-        not(feature = "ch573")
-    ),
-    link_section = ".highcode"
-)]
+#[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
 pub fn validate_channel_map(map: [u8; 5]) -> Result<(), ConnError> {
     if map[4] & 0xe0 != 0 || map.iter().map(|b| b.count_ones()).sum::<u32>() < 2 {
         Err(ConnError::ChannelMap)
@@ -232,14 +218,7 @@ pub fn validate_channel_map(map: [u8; 5]) -> Result<(), ConnError> {
     }
 }
 
-#[cfg_attr(
-    all(
-        target_arch = "riscv32",
-        any(not(feature = "small-ram"), feature = "ch32v208"),
-        not(feature = "ch573")
-    ),
-    link_section = ".highcode"
-)]
+#[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
 pub(crate) fn validate_timing(
     win_size: u8,
     win_offset: u16,
@@ -429,14 +408,7 @@ impl ChannelSelection {
         }
     }
 
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn set_map(&mut self, map: [u8; 5]) -> Result<(), ConnError> {
         match self {
             Self::Csa1(csa) => csa.set_map(map),
@@ -446,14 +418,7 @@ impl ChannelSelection {
 
     /// Call once for every connection event, including missed events. The
     /// counter is part of the CSA #2 input and ignored by CSA #1.
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn next_channel(&mut self, event_counter: u16) -> u8 {
         match self {
             Self::Csa1(csa) => csa.next_channel(),
@@ -673,14 +638,7 @@ impl PeripheralConnection {
         self.event_start_us
     }
 
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     fn widening_us(&self) -> u32 {
         const CENTRAL_PPM: [u32; 8] = [500, 250, 150, 100, 75, 50, 30, 20];
         // Conservative local clock accuracy: 500 ppm. Include timestamp jitter.
@@ -690,14 +648,7 @@ impl PeripheralConnection {
         (widening + 16).min(u32::from(self.params.interval) * 625 - 150)
     }
 
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn rx_start_us(&self) -> u32 {
         self.event_start_us.wrapping_sub(self.widening_us())
     }
@@ -705,28 +656,14 @@ impl PeripheralConnection {
     /// End of the possible packet-start window. The radio must allow a packet
     /// starting before this deadline to finish; see
     /// [`Self::rx_complete_allowance_us`] for the on-air size.
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn rx_end_us(&self) -> u32 {
         self.event_start_us
             .wrapping_add(self.window_width_us + self.widening_us())
     }
 
     /// On-air time of the largest accepted PDU at the current RX PHY.
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn rx_complete_allowance_us(&self) -> u32 {
         phy_overhead_us(self.rx_phy) + u32::from(self.rx_max_payload) * phy_octet_us(self.rx_phy)
     }
@@ -734,14 +671,7 @@ impl PeripheralConnection {
     /// Allow the latest-starting packet to finish. Use this for the initial
     /// hardware window and the software no-capture timeout, while still
     /// honoring earlier finite, supervision and event deadlines.
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn rx_complete_end_us(&self) -> u32 {
         self.rx_end_us()
             .wrapping_add(self.rx_complete_allowance_us())
@@ -749,14 +679,7 @@ impl PeripheralConnection {
 
     /// Until the first valid data PDU, establishment is bounded by six
     /// connection intervals. Afterwards use the negotiated supervision timer.
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn supervision_deadline_us(&self) -> u32 {
         let timeout_us = if self.established {
             u32::from(self.params.timeout) * 10_000
@@ -766,14 +689,7 @@ impl PeripheralConnection {
         self.supervision_base_us.wrapping_add(timeout_us)
     }
 
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn supervision_expired(&self, now_us: u32) -> bool {
         time_reached(now_us, self.supervision_deadline_us())
     }
@@ -782,13 +698,7 @@ impl PeripheralConnection {
     /// must denote the on-air end, with backend interrupt latency removed.
     /// A later packet in the same event refreshes supervision, not the anchor.
     /// Returns false for an invalid length or a link that already expired.
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     pub fn on_rx_anchor(&mut self, rx_done_us: u32, payload_len: u8) -> bool {
         self.received_packet(rx_done_us, payload_len, true)
     }
@@ -796,24 +706,12 @@ impl PeripheralConnection {
     /// A received packet with a matching access address but a CRC error still
     /// establishes the link and determines the first anchor (Core 5.4 Vol 6
     /// Part B §4.5.5); it does not refresh supervision.
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     pub fn on_rx_anchor_crc(&mut self, rx_done_us: u32, payload_len: u8) -> bool {
         self.received_packet(rx_done_us, payload_len, false)
     }
 
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
     fn received_packet(&mut self, rx_done_us: u32, payload_len: u8, crc_ok: bool) -> bool {
         if self.supervision_expired(rx_done_us)
             || (crc_ok && usize::from(payload_len) > usize::from(self.rx_max_payload))
@@ -871,14 +769,7 @@ impl PeripheralConnection {
         Ok(())
     }
 
-    #[cfg_attr(
-        all(
-            target_arch = "riscv32",
-            any(not(feature = "small-ram"), feature = "ch32v208"),
-            not(feature = "ch573")
-        ),
-        link_section = ".highcode"
-    )]
+    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     pub fn next_event(&mut self) -> Result<(), ConnError> {
         self.event_start_us = self
             .event_start_us
