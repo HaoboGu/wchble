@@ -94,6 +94,7 @@ dependencies = [
  "static_cell",
  "trouble-host",
  "wchble",
+ "wchble-trouble",
 ]
 
 [[package]]
@@ -680,6 +681,16 @@ dependencies = [
  "critical-section",
  "embassy-sync",
  "embedded-io",
+]
+
+[[package]]
+name = "wchble-trouble"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embassy-crypto",
+ "embassy-time-driver",
+ "wchble",
 ]
 
 [[package]]

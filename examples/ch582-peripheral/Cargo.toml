@@ -21,6 +21,7 @@ ch5xx-hal = { path = "../../../ch5xx-hal", features = [
 # The fixture uses legacy 27-byte LL data packets. Use the smaller HCI
 # transport to reserve SRAM and system stack for Trouble and the LL pump.
 wchble = { path = "../..", features = ["ch583", "controller", "small-ram", "hci-packet-128"] }
+wchble-trouble = { path = "../../crates/wchble-trouble", features = ["time-driver"] }
 qingke-rt = { version = "0.8.4", features = ["highcode"] }
 panic-halt = "1.0"
 static_cell = "2.1"

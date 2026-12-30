@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "wchble-trouble"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = []
+time-driver = ["dep:critical-section", "dep:embassy-time-driver"]
+rng = ["dep:embassy-crypto", "wchble/controller"]
+aes-ch583 = ["dep:embassy-crypto", "wchble/ch583", "wchble/controller"]
+
+[dependencies]
+wchble = { path = "../..", default-features = false }
+critical-section = { version = "1", optional = true }
+embassy-time-driver = { version = "0.2", optional = true }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
+
+[dev-dependencies]
+critical-section = { version = "1", features = ["std"] }

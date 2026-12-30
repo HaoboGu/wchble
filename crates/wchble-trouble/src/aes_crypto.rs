@@ -234,6 +234,7 @@ fn dbl(block: &[u8; 16]) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::CmacState;
+    use alloc::vec::Vec;
     use wchble::crypto::Aes128;
 
     const KEY: [u8; 16] = [

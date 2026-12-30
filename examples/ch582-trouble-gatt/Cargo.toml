@@ -20,6 +20,8 @@ secure = [
     "trouble-host/security",
     "dep:embassy-crypto",
     "dep:p256-min",
+    "wchble-trouble/rng",
+    "wchble-trouble/aes-ch583",
 ]
 # Acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
 # and never part of a product image: it lets any peer in range erase bonds.
@@ -51,6 +53,7 @@ wchble = { path = "../..", features = [
     "controller",
     "small-ram",
 ] }
+wchble-trouble = { path = "../../crates/wchble-trouble", features = ["time-driver"] }
 panic-halt = "1.0"
 static_cell = "2.1"
 portable-atomic = { version = "1.11", features = ["critical-section"] }
