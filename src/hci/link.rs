@@ -232,6 +232,16 @@ impl<'a, X: LinkExtras> RunnerHost<'a, X> {
     fn live(&self) -> bool {
         self.bridge().link_key() == self.key
     }
+
+    #[inline(always)]
+    pub(crate) fn soft_mut(&mut self) -> &mut SoftRunner {
+        self.soft
+    }
+
+    #[inline(always)]
+    pub(crate) fn extras(&self) -> &X {
+        &self.extras
+    }
 }
 
 impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {

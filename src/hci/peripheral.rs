@@ -1,0 +1,1038 @@
+//! High-level BLE peripheral resource bundle and radio runner.
+//!
+//! Provides a `StaticCell`-friendly [`BleResources`] container and a
+//! [`peripheral()`] constructor returning `(SoftController, PeripheralRunner)`
+//! alongside a cooperative [`IdleHook`] for polling the Host and flushing
+//! persistent storage during radio idle windows.
+
+use core::cell::Cell;
+use core::future::Future;
+use core::mem::MaybeUninit;
+use core::pin::Pin;
+use core::task::{Context, Waker};
+
+use crate::ll::conn::{ConnError, ConnectParams};
+use crate::ll::link::{self, Control, RxResult, X1Snapshot};
+use crate::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
+use crate::rf::{LinkRadio, PhyMode, Response};
+use crate::time::InstantUs;
+
+#[inline(always)]
+fn reached(now: u32, target: u32) -> bool {
+    now.wrapping_sub(target) < 0x8000_0000
+}
+
+use super::connection::{ConnectionInfo, RadioRequest};
+use super::controller::SoftController;
+use super::link::{AesFromKey, LinkExtras, RunnerHost};
+use super::runner::SoftRunner;
+
+/// Static-storage bundle for a single-link BLE peripheral.
+///
+/// Holds the [`SoftRunner`], an uninitialized [`link::Session`] slot, and the
+/// four DMA buffers required by the radio engine. Initialize via
+/// [`BleResources::init_in_place`] inside a `StaticCell` so large controller
+/// state is constructed directly in `.bss` without touching the stack.
+pub struct BleResources<A: AesFromKey = crate::crypto::Aes128> {
+    soft: MaybeUninit<SoftRunner>,
+    session: MaybeUninit<link::Session<A>>,
+    rx: DmaBuf<RX_DMA_MIN>,
+    tx: DmaBuf<MAX_PDU>,
+    adv: DmaBuf<64>,
+    rsp: DmaBuf<64>,
+}
+
+impl<A: AesFromKey> BleResources<A> {
+    /// Initialize `slot` in place with zero stack temporaries.
+    ///
+    /// Leaves `session` uninitialized until a connection is established.
+    pub fn init_in_place<'a>(slot: &'a mut MaybeUninit<Self>) -> &'a mut Self {
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: `ptr` points to valid, uninitialized `BleResources` storage.
+        // `DmaBuf<N>` is `#[repr(transparent)]` over `[u8; N]`, so zeroing its
+        // bytes produces valid `DmaBuf` values, and `SoftRunner::new_in_place`
+        // initializes `soft` in place without stack temporaries.
+        unsafe {
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).rx), 0, 1);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).tx), 0, 1);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).adv), 0, 1);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).rsp), 0, 1);
+            SoftRunner::new_in_place(core::ptr::addr_of_mut!((*ptr).soft).cast());
+            &mut *ptr
+        }
+    }
+
+    /// Borrow the underlying [`SoftRunner`] mutably.
+    #[inline(always)]
+    pub fn soft_mut(&mut self) -> &mut SoftRunner {
+        // SAFETY: `init_in_place` always initializes `soft`.
+        unsafe { self.soft.assume_init_mut() }
+    }
+
+    /// Borrow the underlying [`SoftRunner`].
+    #[inline(always)]
+    pub fn soft(&self) -> &SoftRunner {
+        // SAFETY: `init_in_place` always initializes `soft`.
+        unsafe { self.soft.assume_init_ref() }
+    }
+}
+
+/// Construct the Host-facing [`SoftController`] and radio-side [`PeripheralRunner`].
+pub fn peripheral<'a, A: AesFromKey>(
+    resources: &'a mut BleResources<A>,
+) -> (SoftController, PeripheralRunner<'a, A>) {
+    (crate::hci::new(), PeripheralRunner { resources })
+}
+
+/// High-level state transitions reported to [`IdleHook::on_event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeripheralState {
+    Advertising,
+    Connected,
+    Stopped,
+}
+
+/// Return reason for [`PeripheralRunner::run`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeripheralOutcome {
+    /// Configured `duration_us` elapsed cleanly and the radio was stopped.
+    BudgetElapsed,
+    /// Radio failed to stop cleanly or failed to build a scan response PDU.
+    RadioFault,
+}
+
+/// Diagnostic and lifecycle events emitted by [`PeripheralRunner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeripheralEvent {
+    State(PeripheralState),
+    RadioReset,
+    DisconnectRequest(u8),
+    AdvTxAttempt,
+    AdvTxOk,
+    AdvTxErr,
+    AdvRxCrcErr {
+        channel: u8,
+        header: u8,
+        air_len: u8,
+        end_us: u32,
+    },
+    AdvRxIgnored,
+    ScanReqAllowed,
+    ScanRspSent(Response),
+    ScanRspErr,
+    ConnectIndSeen,
+    ConnectAdmitted {
+        channel: u8,
+        header: u8,
+        len: u8,
+        params: ConnectParams,
+        end_us: u32,
+        admit_us: u32,
+    },
+    ConnectRejected {
+        admit_us: u32,
+    },
+    ConnectParseErr {
+        channel: u8,
+        header: u8,
+        len: u8,
+        err: ConnError,
+        end_us: u32,
+    },
+    BuildScanRspFailed,
+    RadioFault,
+}
+
+/// Static configuration for [`PeripheralRunner::run`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeripheralConfig {
+    pub local_features: [u8; 8],
+    /// Optional finite run budget in microseconds (`None` runs forever).
+    pub duration_us: Option<u32>,
+    /// Advertising RX window length in microseconds.
+    pub adv_rx_window_us: u32,
+    /// Advertising RX capture timeout in microseconds.
+    pub adv_capture_timeout_us: u32,
+    /// Idle slice duration when advertising is disabled.
+    pub disabled_idle_us: u32,
+}
+
+impl PeripheralConfig {
+    /// Build a default infinite-run configuration for `local_features`.
+    pub const fn new(local_features: [u8; 8]) -> Self {
+        Self {
+            local_features,
+            duration_us: None,
+            adv_rx_window_us: 600,
+            adv_capture_timeout_us: 700,
+            disabled_idle_us: 5_000,
+        }
+    }
+
+    /// Set a finite run budget in microseconds.
+    pub const fn with_duration_us(mut self, duration_us: u32) -> Self {
+        self.duration_us = Some(duration_us);
+        self
+    }
+}
+
+/// Cooperative idle hook invoked by [`PeripheralRunner`] between advertising
+/// events and inside connection idle gaps (after the LL stack frame unwinds).
+pub trait IdleHook {
+    /// Poll the Host / flush storage until `until_us`.
+    ///
+    /// `deadline_us` is `Some(rf_deadline)` inside a connection idle gap and
+    /// `None` between advertising events.
+    fn on_idle(&mut self, soft: &mut SoftRunner, until_us: u32, deadline_us: Option<u32>);
+
+    /// Called once per advertising loop iteration before building PDUs.
+    #[inline(always)]
+    fn on_adv_tick(&mut self, _soft: &mut SoftRunner) {}
+
+    /// Called after a connection closes and its session has been dropped.
+    #[inline(always)]
+    fn after_close(&mut self, _soft: &mut SoftRunner) {}
+
+    /// Observe peripheral lifecycle and advertising events.
+    #[inline(always)]
+    fn on_event(&mut self, _event: PeripheralEvent) {}
+}
+
+#[inline(never)]
+fn poll_host_once<F: Future>(future: Pin<&mut F>) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    future.poll(&mut cx).is_ready()
+}
+
+// Keep HCI dispatch temporaries off the stack during Host polling.
+#[inline(never)]
+fn pump_controller_once(soft: &mut SoftRunner) {
+    soft.pump_once();
+}
+
+/// Pump [`SoftRunner`] and poll `future` up to `max_polls` times while at least
+/// `guard_us` remains before `until_us`. Returns `true` if `future` completed.
+pub fn pump_and_poll<F: Future, C: InstantUs>(
+    soft: &mut SoftRunner,
+    mut future: Pin<&mut F>,
+    clock: &C,
+    until_us: u32,
+    guard_us: u32,
+    max_polls: usize,
+) -> bool {
+    let mut completed = false;
+    for _ in 0..max_polls {
+        let now = clock.now_us();
+        if reached(now.wrapping_add(guard_us), until_us) {
+            break;
+        }
+        pump_controller_once(soft);
+        if poll_host_once(future.as_mut()) {
+            completed = true;
+        }
+        if reached(clock.now_us(), until_us) {
+            break;
+        }
+    }
+    completed
+}
+
+/// Minimal [`IdleHook`] that pumps [`SoftRunner`] and polls an async Host future.
+pub struct FutureIdle<'a, F: Future, C: InstantUs> {
+    pub future: Pin<&'a mut F>,
+    pub clock: &'a C,
+}
+
+impl<F: Future, C: InstantUs> IdleHook for FutureIdle<'_, F, C> {
+    fn on_idle(&mut self, soft: &mut SoftRunner, until_us: u32, _deadline_us: Option<u32>) {
+        pump_and_poll(soft, self.future.as_mut(), self.clock, until_us, 2_000, 4);
+    }
+}
+
+/// Radio-side peripheral runner owning [`BleResources`].
+pub struct PeripheralRunner<'a, A: AesFromKey = crate::crypto::Aes128> {
+    resources: &'a mut BleResources<A>,
+}
+
+impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
+    /// Borrow the underlying [`SoftRunner`] mutably.
+    #[inline(always)]
+    pub fn soft_mut(&mut self) -> &mut SoftRunner {
+        self.resources.soft_mut()
+    }
+
+    /// Borrow the underlying [`SoftRunner`].
+    #[inline(always)]
+    pub fn soft(&self) -> &SoftRunner {
+        self.resources.soft()
+    }
+
+    /// Run the BLE peripheral advertising and connection loop.
+    pub fn run<R, C, I, E>(
+        &mut self,
+        radio: &mut R,
+        clock: &C,
+        idle: &mut I,
+        extras: &mut E,
+        config: PeripheralConfig,
+    ) -> PeripheralOutcome
+    where
+        R: LinkRadio,
+        C: InstantUs,
+        I: IdleHook,
+        E: LinkExtras<Aes = A>,
+    {
+        let finish = config
+            .duration_us
+            .map(|budget| clock.now_us().wrapping_add(budget));
+        let outcome = self.advertise(radio, clock, idle, extras, &config, finish);
+        if outcome == PeripheralOutcome::BudgetElapsed && !radio.stop(clock) {
+            idle.on_event(PeripheralEvent::RadioFault);
+            return PeripheralOutcome::RadioFault;
+        }
+        idle.on_event(PeripheralEvent::State(PeripheralState::Stopped));
+        outcome
+    }
+
+    fn advertise<R, C, I, E>(
+        &mut self,
+        radio: &mut R,
+        clock: &C,
+        idle: &mut I,
+        extras: &mut E,
+        config: &PeripheralConfig,
+        finish: Option<u32>,
+    ) -> PeripheralOutcome
+    where
+        R: LinkRadio,
+        C: InstantUs,
+        I: IdleHook,
+        E: LinkExtras<Aes = A>,
+    {
+        let mut rng = clock.now_us() | 1;
+        while finish.is_none_or(|f| !reached(clock.now_us(), f)) {
+            idle.on_event(PeripheralEvent::State(PeripheralState::Advertising));
+            // SAFETY: `init_in_place` always initializes `soft`.
+            let soft = unsafe { self.resources.soft.assume_init_mut() };
+            if let Some(request) = soft.bridge.take_radio_request() {
+                match request {
+                    RadioRequest::Reset => {
+                        if !radio.stop(clock) {
+                            idle.on_event(PeripheralEvent::RadioFault);
+                            return PeripheralOutcome::RadioFault;
+                        }
+                        soft.bridge.reset_finished();
+                        soft.reset_radio_stopped();
+                        idle.on_event(PeripheralEvent::RadioReset);
+                    }
+                    RadioRequest::Disconnect { reason } => {
+                        idle.on_event(PeripheralEvent::DisconnectRequest(reason));
+                    }
+                }
+            }
+            idle.on_adv_tick(soft);
+            soft.poll_privacy(clock.now_us());
+            let Some(adv_len) = soft.build_adv_pdu(&mut self.resources.adv.0) else {
+                let until = clock.now_us().wrapping_add(config.disabled_idle_us);
+                idle.on_idle(soft, until, None);
+                continue;
+            };
+            let Some(rsp_len) = soft.ll.adv.build_scan_rsp(&mut self.resources.rsp.0) else {
+                idle.on_event(PeripheralEvent::BuildScanRspFailed);
+                return PeripheralOutcome::RadioFault;
+            };
+            let channel_map = soft.ll.adv.channel_map;
+            let event_start = clock.now_us();
+            radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+            radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
+            for channel in [37u8, 38, 39] {
+                if channel_map & (1 << (channel - 37)) == 0 {
+                    continue;
+                }
+                if finish.is_some_and(|f| reached(clock.now_us(), f)) {
+                    break;
+                }
+                match self.advertise_on_channel(
+                    radio, clock, idle, extras, config, adv_len, rsp_len, channel, finish,
+                ) {
+                    AdvStep::Continue => {}
+                    AdvStep::EndEvent => break,
+                    AdvStep::Fault => return PeripheralOutcome::RadioFault,
+                    AdvStep::Connect(params, end) => {
+                        if !self
+                            .run_connection(radio, clock, idle, extras, config, params, end, finish)
+                        {
+                            return PeripheralOutcome::RadioFault;
+                        }
+                        if !radio.stop(clock) {
+                            idle.on_event(PeripheralEvent::RadioFault);
+                            return PeripheralOutcome::RadioFault;
+                        }
+                        idle.on_event(PeripheralEvent::State(PeripheralState::Advertising));
+                        radio.set_phy(PhyMode::Rate1m, PhyMode::Rate1m);
+                        radio.set_aa_crc(0x8e89_bed6, 0x55_5555);
+                        break;
+                    }
+                }
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            // SAFETY: `init_in_place` always initializes `soft`.
+            let soft = unsafe { self.resources.soft.assume_init_mut() };
+            let interval_us = soft.adv_interval_us() + rng % 10_001;
+            let next = event_start.wrapping_add(interval_us);
+            while !reached(clock.now_us(), next)
+                && finish.is_none_or(|f| !reached(clock.now_us(), f))
+            {
+                idle.on_idle(soft, next, None);
+                if !soft.adv_enabled() {
+                    break;
+                }
+            }
+        }
+        PeripheralOutcome::BudgetElapsed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn advertise_on_channel<R, C, I, E>(
+        &mut self,
+        radio: &mut R,
+        clock: &C,
+        idle: &mut I,
+        extras: &mut E,
+        config: &PeripheralConfig,
+        adv_len: usize,
+        rsp_len: usize,
+        channel: u8,
+        finish: Option<u32>,
+    ) -> AdvStep
+    where
+        R: LinkRadio,
+        C: InstantUs,
+        I: IdleHook,
+        E: LinkExtras<Aes = A>,
+    {
+        // SAFETY: `init_in_place` always initializes `soft`.
+        let soft = unsafe { self.resources.soft.assume_init_mut() };
+        let own_addr = soft.ll.adv.own_addr;
+        let random_addr = soft.ll.adv.random_addr;
+        if radio.set_channel(channel).is_err() {
+            idle.on_event(PeripheralEvent::RadioFault);
+            return AdvStep::Fault;
+        }
+        idle.on_event(PeripheralEvent::AdvTxAttempt);
+        // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
+        // the engine on error; `adv` lives for the entire call.
+        if unsafe { radio.tx_basic(clock, &self.resources.adv.0[..adv_len], 10_000, None) }.is_err()
+        {
+            idle.on_event(PeripheralEvent::AdvTxErr);
+            if !radio.stop(clock) {
+                idle.on_event(PeripheralEvent::RadioFault);
+                return AdvStep::Fault;
+            }
+            return AdvStep::Continue;
+        }
+        idle.on_event(PeripheralEvent::AdvTxOk);
+
+        let rx_until = clock.now_us().wrapping_add(config.adv_rx_window_us);
+        let rx_expires = finish.unwrap_or_else(|| rx_until.wrapping_add(100_000));
+        let packet = {
+            let idle_until = Cell::new(None);
+            let runner_extras = RunnerExtras {
+                inner: extras,
+                idle_until: &idle_until,
+            };
+            let mut host = RunnerHost::new(soft, runner_extras);
+            let mut arm_times = [0; 2];
+            receive_adv(
+                radio,
+                clock,
+                &mut host,
+                &mut self.resources.rx,
+                rx_until,
+                rx_expires,
+                config.adv_capture_timeout_us,
+                &mut arm_times,
+                channel,
+                idle,
+            )
+        };
+        let packet = match packet {
+            AdvRx::Packet(p) => p,
+            AdvRx::None => return AdvStep::Continue,
+            AdvRx::Fault => return AdvStep::Fault,
+        };
+
+        let pdu = &self.resources.rx.0[..packet.len];
+        if soft.ll.adv.validate_scan_req(pdu, packet.crc_ok) {
+            let scanner = [pdu[2], pdu[3], pdu[4], pdu[5], pdu[6], pdu[7]];
+            if soft.scan_request_allowed(scanner, pdu[0] & 0x40 != 0) {
+                idle.on_event(PeripheralEvent::ScanReqAllowed);
+                let start = packet.end.wrapping_add(radio.response_lead_us());
+                // SAFETY: `rsp` is owned by `self.resources` and unchanged.
+                match unsafe { radio.respond(clock, &self.resources.rsp.0[..rsp_len], start) } {
+                    Ok(resp) => idle.on_event(PeripheralEvent::ScanRspSent(resp)),
+                    Err(_) => idle.on_event(PeripheralEvent::ScanRspErr),
+                }
+            }
+            if !radio.stop(clock) {
+                idle.on_event(PeripheralEvent::RadioFault);
+                return AdvStep::Fault;
+            }
+        } else if pdu[0] & 0x0f == 5 {
+            if !radio.stop(clock) {
+                idle.on_event(PeripheralEvent::RadioFault);
+                return AdvStep::Fault;
+            }
+            idle.on_event(PeripheralEvent::ConnectIndSeen);
+            match ConnectParams::parse(pdu, packet.crc_ok, own_addr, random_addr) {
+                Ok(params) => {
+                    let started = clock.now_us();
+                    let accepted = soft.admit_connection(params.peer_addr, params.peer_random);
+                    let admit_us = clock.now_us().wrapping_sub(started);
+                    if !accepted {
+                        idle.on_event(PeripheralEvent::ConnectRejected { admit_us });
+                        return AdvStep::EndEvent;
+                    }
+                    idle.on_event(PeripheralEvent::ConnectAdmitted {
+                        channel,
+                        header: pdu[0],
+                        len: pdu[1],
+                        params,
+                        end_us: packet.end,
+                        admit_us,
+                    });
+                    return AdvStep::Connect(params, packet.end);
+                }
+                Err(err) => {
+                    idle.on_event(PeripheralEvent::ConnectParseErr {
+                        channel,
+                        header: pdu[0],
+                        len: pdu[1],
+                        err,
+                        end_us: packet.end,
+                    });
+                }
+            }
+        } else {
+            idle.on_event(PeripheralEvent::AdvRxIgnored);
+            if !radio.stop(clock) {
+                idle.on_event(PeripheralEvent::RadioFault);
+                return AdvStep::Fault;
+            }
+        }
+        AdvStep::Continue
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn run_connection<R, C, I, E>(
+        &mut self,
+        radio: &mut R,
+        clock: &C,
+        idle: &mut I,
+        extras: &mut E,
+        config: &PeripheralConfig,
+        params: ConnectParams,
+        end: u32,
+        finish: Option<u32>,
+    ) -> bool
+    where
+        R: LinkRadio,
+        C: InstantUs,
+        I: IdleHook,
+        E: LinkExtras<Aes = A>,
+    {
+        let began = clock.now_us();
+        let soft = unsafe { self.resources.soft.assume_init_mut() };
+        let session_ptr = self.resources.session.as_mut_ptr();
+        // SAFETY: `session_ptr` points to valid uninitialized storage and no
+        // previous session is live.
+        let session = unsafe {
+            init_session(session_ptr, soft, params, end, began, config.local_features);
+            &mut *session_ptr
+        };
+        if soft.ll.adv.random_addr && crate::ll::privacy::is_resolvable(soft.ll.adv.own_addr) {
+            session.set_own_rpa(soft.ll.adv.own_addr);
+        }
+
+        let idle_until = Cell::new(None);
+        let runner_extras = RunnerExtras {
+            inner: extras,
+            idle_until: &idle_until,
+        };
+        let mut host = RunnerHost::new(soft, runner_extras);
+        radio.set_aa_crc(params.access_addr, params.crc_init);
+        idle.on_event(PeripheralEvent::State(PeripheralState::Connected));
+
+        let schedule = finish.map(|finish_us| {
+            let budget = if reached(began, finish_us) {
+                0
+            } else {
+                finish_us.wrapping_sub(began)
+            };
+            link::budget_schedule(began, budget, params.timeout, params.interval)
+        });
+        let mut terminating = false;
+
+        let ok = loop {
+            if let Some((terminate_at, _)) = schedule {
+                if !terminating && reached(clock.now_us(), terminate_at) {
+                    session.request_owner_terminate(&mut host, clock.now_us());
+                    terminating = true;
+                }
+            }
+            // SAFETY: `rx` and `tx` are owned by `self.resources`; `StopTimeout`
+            // returns `false` so caller halts without reusing them.
+            let control = unsafe {
+                step_connection(
+                    session,
+                    &mut host,
+                    radio,
+                    clock,
+                    &mut self.resources.rx,
+                    &mut self.resources.tx,
+                    schedule.map(|(_, step_finish)| step_finish),
+                )
+            };
+            match control {
+                Control::Continue => {
+                    if let Some((deadline, mut until)) = host.extras().idle_until.take() {
+                        if let Some((terminate_at, _)) = schedule {
+                            if !terminating && reached(until, terminate_at) {
+                                until = terminate_at;
+                            }
+                        }
+                        idle.on_idle(host.soft_mut(), until, Some(deadline));
+                    }
+                }
+                Control::Closed(_) | Control::Reset => break true,
+                Control::Finish => {
+                    if !link::close_session(&mut host, radio, clock, &*session, 0x16) {
+                        idle.on_event(PeripheralEvent::RadioFault);
+                        break false;
+                    }
+                    break true;
+                }
+                Control::StopTimeout => {
+                    idle.on_event(PeripheralEvent::RadioFault);
+                    break false;
+                }
+            }
+        };
+
+        // SAFETY: `session_ptr` was initialized by `init_session` and is no longer borrowed.
+        unsafe { core::ptr::drop_in_place(session_ptr) };
+        if ok {
+            idle.after_close(self.resources.soft_mut());
+        }
+        ok
+    }
+}
+
+enum AdvStep {
+    Continue,
+    EndEvent,
+    Connect(ConnectParams, u32),
+    Fault,
+}
+
+enum AdvRx {
+    Packet(link::Received),
+    None,
+    Fault,
+}
+
+#[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn receive_adv<R, C, I, E>(
+    radio: &mut R,
+    clock: &C,
+    host: &mut RunnerHost<'_, RunnerExtras<'_, E>>,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    until: u32,
+    expires: u32,
+    capture_timeout_us: u32,
+    arm_times: &mut [u32; 2],
+    channel: u8,
+    idle: &mut I,
+) -> AdvRx
+where
+    R: LinkRadio,
+    C: InstantUs,
+    I: IdleHook,
+    E: LinkExtras,
+{
+    // SAFETY: `rx` is owned by `BleResources`. A miss after arm stops the engine.
+    // A packet leaves a primed engine running; the caller stops it.
+    let received = unsafe {
+        link::receive(
+            radio,
+            clock,
+            host,
+            rx,
+            until,
+            expires,
+            capture_timeout_us,
+            arm_times,
+        )
+    };
+    match received {
+        RxResult::Packet(packet) if packet.len <= 40 => {
+            if !packet.crc_ok {
+                idle.on_event(PeripheralEvent::AdvRxCrcErr {
+                    channel,
+                    header: rx.0[0],
+                    air_len: packet.air_len,
+                    end_us: packet.end,
+                });
+            }
+            AdvRx::Packet(packet)
+        }
+        RxResult::Packet(_) => {
+            idle.on_event(PeripheralEvent::AdvRxIgnored);
+            if !radio.stop(clock) {
+                idle.on_event(PeripheralEvent::RadioFault);
+                return AdvRx::Fault;
+            }
+            AdvRx::None
+        }
+        RxResult::Missed => AdvRx::None,
+        RxResult::Stopped => {
+            idle.on_event(PeripheralEvent::RadioFault);
+            AdvRx::Fault
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn init_session<A: AesFromKey>(
+    session: *mut link::Session<A>,
+    soft: &mut SoftRunner,
+    params: ConnectParams,
+    end: u32,
+    began: u32,
+    local_features: [u8; 8],
+) {
+    let mut enc_rsp_random = [0u8; 12];
+    soft.fill_random(&mut enc_rsp_random);
+    session.write(link::Session::new(
+        params,
+        soft.ll.adv.chsel,
+        end,
+        began,
+        enc_rsp_random,
+        local_features,
+    ));
+}
+
+#[inline(never)]
+unsafe fn step_connection<E: LinkExtras, R: LinkRadio, C: InstantUs>(
+    session: &mut link::Session<E::Aes>,
+    host: &mut RunnerHost<'_, RunnerExtras<'_, E>>,
+    radio: &mut R,
+    clock: &C,
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    tx: &mut DmaBuf<MAX_PDU>,
+    budget_finish: Option<u32>,
+) -> Control {
+    match budget_finish {
+        Some(finish) => unsafe { link::step_budget(session, host, radio, clock, rx, tx, finish) },
+        None => {
+            let horizon = clock.now_us().wrapping_add(u32::MAX / 4);
+            unsafe { link::step(session, host, radio, clock, rx, tx, horizon) }
+        }
+    }
+}
+
+struct RunnerExtras<'a, E: LinkExtras> {
+    inner: &'a mut E,
+    idle_until: &'a Cell<Option<(u32, u32)>>,
+}
+
+impl<E: LinkExtras> LinkExtras for RunnerExtras<'_, E> {
+    type Aes = E::Aes;
+
+    #[inline(always)]
+    fn local_features(&self) -> [u8; 8] {
+        self.inner.local_features()
+    }
+    #[inline(always)]
+    fn allows_feature_request(&self) -> bool {
+        self.inner.allows_feature_request()
+    }
+    #[inline(always)]
+    fn stat_inc(&mut self, slot: usize) {
+        self.inner.stat_inc(slot);
+    }
+    #[inline(always)]
+    fn stat_put(&mut self, slot: usize, value: u32) {
+        self.inner.stat_put(slot, value);
+    }
+    #[inline(always)]
+    fn stat_get(&self, slot: usize) -> u32 {
+        self.inner.stat_get(slot)
+    }
+    #[inline(always)]
+    fn sec_inc(&mut self, slot: usize) {
+        self.inner.sec_inc(slot);
+    }
+    #[inline(always)]
+    fn sec_put(&mut self, slot: usize, value: u32) {
+        self.inner.sec_put(slot, value);
+    }
+    #[inline(always)]
+    fn trace(
+        &mut self,
+        now_us: u32,
+        kind: u32,
+        event: u16,
+        channel: u8,
+        header: u8,
+        len: u8,
+        a: u32,
+        b: u32,
+    ) {
+        self.inner
+            .trace(now_us, kind, event, channel, header, len, a, b);
+    }
+    #[inline(always)]
+    fn diag_acl_raw(&mut self, llid: u8, payload: &[u8], ciphertext: bool) {
+        self.inner.diag_acl_raw(llid, payload, ciphertext);
+    }
+    #[inline(always)]
+    fn diag_acl_plain(&mut self, llid: u8, payload: &[u8]) {
+        self.inner.diag_acl_plain(llid, payload);
+    }
+    #[inline(always)]
+    fn diag_control_opcode(&mut self, opcode: u8) {
+        self.inner.diag_control_opcode(opcode);
+    }
+    #[inline(always)]
+    fn note_bad_pdu(&mut self, header: u8, len: usize) {
+        self.inner.note_bad_pdu(header, len);
+    }
+    #[inline(always)]
+    fn note_rx_frame(&mut self, len: usize) {
+        self.inner.note_rx_frame(len);
+    }
+    #[inline(always)]
+    fn note_rx_oversize(&mut self) {
+        self.inner.note_rx_oversize();
+    }
+    #[inline(always)]
+    fn note_start_req_queued(&mut self) {
+        self.inner.note_start_req_queued();
+    }
+    #[inline(always)]
+    fn note_start_rsp_queued(&mut self) {
+        self.inner.note_start_rsp_queued();
+    }
+    #[inline(always)]
+    fn diag_skipped_event(&mut self) {
+        self.inner.diag_skipped_event();
+    }
+    #[inline(always)]
+    fn resolve_peer(&mut self, soft: &mut SoftRunner, info: &mut ConnectionInfo) {
+        self.inner.resolve_peer(soft, info);
+    }
+    #[inline(always)]
+    fn published_connection(&mut self, soft: &mut SoftRunner) {
+        self.inner.published_connection(soft);
+    }
+    #[inline(always)]
+    fn publish_x1(&mut self, snapshot: &X1Snapshot) {
+        self.inner.publish_x1(snapshot);
+    }
+    #[inline(always)]
+    fn idle_gap(&mut self, _soft: &mut SoftRunner, deadline: u32, until: u32) {
+        self.idle_until.set(Some((deadline, until)));
+    }
+    #[inline(always)]
+    fn after_close(&mut self, soft: &mut SoftRunner) {
+        self.inner.after_close(soft);
+    }
+    #[inline(always)]
+    fn on_disconnect_request(&mut self, reason: u8) {
+        self.inner.on_disconnect_request(reason);
+    }
+    #[inline(always)]
+    fn pre_iteration(&mut self) {
+        self.inner.pre_iteration();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::future::poll_fn;
+    use core::task::Poll;
+
+    use super::*;
+    use crate::hci::NoopExtras;
+    use crate::rf::{Channel, Radio, RfCallback, RxState};
+    use crate::{Error, Result};
+
+    struct FakeClock {
+        now: Cell<u32>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self { now: Cell::new(0) }
+        }
+    }
+
+    impl InstantUs for FakeClock {
+        fn now_us(&self) -> u32 {
+            let cur = self.now.get();
+            self.now.set(cur.wrapping_add(1_000));
+            cur
+        }
+
+        fn delay_us(&self, us: u32) {
+            self.now.set(self.now.get().wrapping_add(us));
+        }
+    }
+
+    struct FakeRadio {
+        stop_ok: bool,
+        stop_calls: u32,
+    }
+
+    impl FakeRadio {
+        fn new(stop_ok: bool) -> Self {
+            Self {
+                stop_ok,
+                stop_calls: 0,
+            }
+        }
+    }
+
+    impl Radio for FakeRadio {
+        fn init<T: InstantUs>(&mut self, _clock: &T) -> Result<()> {
+            Ok(())
+        }
+        fn recalibrate<T: InstantUs>(&mut self, _clock: &T) -> Result<()> {
+            Ok(())
+        }
+        fn shut(&mut self) {}
+        fn set_channel(&mut self, _channel: Channel) -> Result<()> {
+            Ok(())
+        }
+        fn channel(&self) -> Channel {
+            37
+        }
+        fn set_aa_crc(&mut self, _access_address: u32, _crc_init: u32) {}
+        fn set_phy(&mut self, _tx: PhyMode, _rx: PhyMode) {}
+        fn set_whiten_disabled(&mut self, _disabled: bool) {}
+        fn set_encrypt(&mut self, _enabled: bool) {}
+        fn set_callback(&mut self, _cb: Option<RfCallback>) {}
+        unsafe fn tx_basic<T: InstantUs>(
+            &mut self,
+            _clock: &T,
+            _frame: &[u8],
+            _timeout_half_us: u32,
+            _start_cputime: Option<u32>,
+        ) -> Result<()> {
+            Err(Error::Timeout)
+        }
+        unsafe fn rx_basic<T: InstantUs>(
+            &mut self,
+            _clock: &T,
+            _rxbuf: &mut [u8],
+            _window_half_us: u32,
+        ) -> Result<()> {
+            Err(Error::Timeout)
+        }
+        fn rssi(&self) -> i8 {
+            -50
+        }
+        fn crc_ok(&self) -> bool {
+            false
+        }
+    }
+
+    impl LinkRadio for FakeRadio {
+        fn clear_rx_status(&mut self) {}
+        fn rx_state(&mut self) -> RxState {
+            RxState::default()
+        }
+        fn note_capture(&mut self, _now_us: u32) {}
+        fn stop<T: InstantUs>(&mut self, _clock: &T) -> bool {
+            self.stop_calls += 1;
+            self.stop_ok
+        }
+    }
+
+    #[test]
+    fn ble_resources_init_in_place_and_budgeted_run() {
+        let _guard = crate::hci::test_lock::lock();
+        let mut slot = MaybeUninit::<BleResources>::uninit();
+        let resources = BleResources::init_in_place(&mut slot);
+        let (_controller, mut runner) = peripheral(resources);
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new(true);
+        let mut fut = core::pin::pin!(poll_fn(|_| Poll::<()>::Pending));
+        let mut idle = FutureIdle {
+            future: fut.as_mut(),
+            clock: &clock,
+        };
+        let mut extras = NoopExtras::default();
+        let outcome = runner.run(
+            &mut radio,
+            &clock,
+            &mut idle,
+            &mut extras,
+            PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+        );
+        assert_eq!(outcome, PeripheralOutcome::BudgetElapsed);
+        assert!(radio.stop_calls >= 1);
+    }
+
+    #[test]
+    fn peripheral_runner_reports_radio_fault_when_stop_fails() {
+        let _guard = crate::hci::test_lock::lock();
+        let mut slot = MaybeUninit::<BleResources>::uninit();
+        let resources = BleResources::init_in_place(&mut slot);
+        let (_controller, mut runner) = peripheral(resources);
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new(false);
+        let mut fut = core::pin::pin!(poll_fn(|_| Poll::<()>::Pending));
+        let mut idle = FutureIdle {
+            future: fut.as_mut(),
+            clock: &clock,
+        };
+        let mut extras = NoopExtras::default();
+        let outcome = runner.run(
+            &mut radio,
+            &clock,
+            &mut idle,
+            &mut extras,
+            PeripheralConfig::new([0; 8]).with_duration_us(10_000),
+        );
+        assert_eq!(outcome, PeripheralOutcome::RadioFault);
+    }
+
+    #[test]
+    fn pump_and_poll_stops_at_guard_and_max_polls() {
+        let _guard = crate::hci::test_lock::lock();
+        let mut slot = MaybeUninit::<BleResources>::uninit();
+        let resources = BleResources::init_in_place(&mut slot);
+        let clock = FakeClock::new();
+        let mut polls = 0usize;
+        let mut fut = core::pin::pin!(poll_fn(|_| {
+            polls += 1;
+            if polls >= 2 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }));
+        let completed = pump_and_poll(resources.soft_mut(), fut.as_mut(), &clock, 20_000, 2_000, 4);
+        assert!(completed);
+        assert_eq!(polls, 4);
+    }
+}
