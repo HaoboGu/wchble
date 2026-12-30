@@ -14,6 +14,7 @@ rng = ["dep:embassy-crypto", "wchble/controller"]
 aes-ch583 = ["dep:embassy-crypto", "wchble/ch583", "wchble/controller"]
 client-att = ["dep:embassy-sync", "dep:heapless", "dep:trouble-host", "trouble-host/gatt", "trouble-host/security"]
 hogp = ["dep:embassy-time", "dep:trouble-host", "trouble-host/central", "trouble-host/gatt", "wchble/hogp"]
+bond-manager = ["dep:heapless", "dep:trouble-host", "trouble-host/peripheral", "trouble-host/security", "wchble/controller"]
 
 [dependencies]
 wchble = { path = "../..", default-features = false }
