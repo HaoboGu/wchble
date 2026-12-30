@@ -972,31 +972,10 @@ mod shared_driver {
         fn local_features(&self) -> [u8; 8] {
             feature_bits(&[FEATURE_LE_DATA_LENGTH_EXTENSION, FEATURE_LE_CSA2])
         }
-        fn stat_inc(&mut self, _slot: usize) {}
-        fn stat_put(&mut self, _slot: usize, _value: u32) {}
-        fn stat_get(&self, _slot: usize) -> u32 {
-            0
-        }
-        fn sec_inc(&mut self, _slot: usize) {}
-        fn sec_put(&mut self, _slot: usize, _value: u32) {}
-        fn trace(&mut self, _a: u32, _b: u32, _c: u16, _d: u8, _e: u8, _f: u8, _g: u32, _h: u32) {}
-        fn diag_acl_raw(&mut self, _llid: u8, _payload: &[u8], _ciphertext: bool) {}
-        fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {}
-        fn diag_control_opcode(&mut self, _opcode: u8) {}
-        fn note_bad_pdu(&mut self, _header: u8, _len: usize) {}
-        fn note_rx_frame(&mut self, _len: usize) {}
-        fn note_rx_oversize(&mut self) {}
-        fn note_start_req_queued(&mut self) {}
-        fn note_start_rsp_queued(&mut self) {}
-        fn diag_skipped_event(&mut self) {}
-        fn publish_x1(&mut self, _snapshot: &X1Snapshot) {}
         fn idle_gap(&mut self, _soft: &mut SoftRunner, _deadline: u32, until: u32) {
             // Production blocks here until `until`; the fake clock jumps.
             self.now.set(until);
         }
-        fn after_close(&mut self, _soft: &mut SoftRunner) {}
-        fn on_disconnect_request(&mut self, _reason: u8) {}
-        fn pre_iteration(&mut self) {}
     }
 
     fn connect_pdu() -> [u8; 36] {
