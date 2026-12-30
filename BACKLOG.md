@@ -72,6 +72,10 @@ that probe now maps to CH585.
     Trouble-Host 1P+1C / Central HOGP was measured at `16,329 B` static
     `.data+.bss` + `>16,976 B` stack (`>33.3 KiB > 32 KiB` SRAM) and is gated
     off as `SRAM-limited` on CH582.
+  - **Backpressure & RF timing (PR #81):** Added a 2-slot `Session::pending_control`
+    FIFO (for `small-ram` and larger chips) plus `.highcode` zero-copy `respond()`
+    and `wchble opt-level = 3` in `ch582-trouble-gatt`, cutting BlueZ `DUP`/`RETX`
+    by 50% (`280 -> 140`, `284 -> 142`) and eliminating `LLID=3` `RX_BACKPRESSURE`.
   - **CH583M:** Shares the `ch583` backend and identical `LIBCH58xBLE.a`;
     separate CH583M board validation is deferred. Remaining CH582M gates are
     below.
@@ -192,12 +196,13 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 ### CH582M (CH583M deferred)
 
 - [ ] **CH582M `TX_LATE = 0` / air T_IFS calibration, intermittent disconnect
-  timeouts, second peer type, and ≥30-minute long run.** `ch582-trouble-gatt`
-  currently shows `TX_LATE > 0` and `DUP`/`RETX` under BlueZ due to Flash
-  fetch latency in `connection_event()` combined with the 14,500 B `ram-mem.x`
-  stack-gap floor. Need nRF Sniffer 1M/2M T_IFS calibration, a second peer
-  type (Mac/Android), and a ≥30-minute long run. (Separate CH583M board
-  validation is deferred; it shares the `ch583` backend.)
+  timeouts, second peer type, and ≥30-minute long run.** PR #81 halved BlueZ
+  `DUP`/`RETX` (-50%) and eliminated `LLID=3` `RX_BACKPRESSURE` via a 2-slot
+  control FIFO + `.highcode` `respond()`. Remaining: nRF Sniffer 1M/2M `T_IFS`
+  calibration and `TX_LATE = 0` convergence, root cause of intermittent
+  disconnect timeouts, a second peer type (Mac/Android), and a ≥30-minute long
+  run. (Separate CH583M board validation is deferred; it shares the `ch583`
+  backend.)
 - [x] **CH582M Stage 3B (Peripheral HID & 1P+1C/HOGP evaluation).** Peripheral
   HID (`examples/ch582-hid-keyboard`, PR #78) is board-verified against BlueZ
   (`16,359 B` stack gap with `privacy`, `20,611 B` unencrypted). `dual-link`
