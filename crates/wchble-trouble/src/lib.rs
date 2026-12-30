@@ -22,3 +22,6 @@ pub mod client_att;
 
 #[cfg(feature = "hogp")]
 pub mod hogp;
+
+#[cfg(feature = "bond-manager")]
+pub mod bond_manager;
