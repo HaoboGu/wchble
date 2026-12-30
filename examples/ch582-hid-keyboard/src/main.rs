@@ -12,7 +12,7 @@
 extern crate p256_min as _;
 // Registers the CH582 AES-128 ECB/CMAC drivers with embassy-crypto.
 #[cfg(feature = "secure")]
-use ch582_hid_keyboard as _;
+use wchble_trouble as _;
 use ch5xx_hal as hal;
 use core::cell::Cell;
 use core::future::Future;
@@ -57,8 +57,8 @@ mod host;
 #[cfg(feature = "privacy")]
 mod privacy;
 #[cfg(feature = "secure")]
-mod rng;
-mod time_driver;
+use wchble_trouble::rng;
+use wchble_trouble::time_driver;
 
 #[cfg(feature = "secure")]
 type BondStore = DualCopyStore<Ch583DataFlash>;

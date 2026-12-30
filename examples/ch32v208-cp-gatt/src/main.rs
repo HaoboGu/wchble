@@ -62,8 +62,8 @@ mod host;
 #[cfg(feature = "privacy")]
 mod privacy;
 #[cfg(feature = "secure")]
-mod rng;
-mod time_driver;
+use wchble_trouble::rng;
+use wchble_trouble::time_driver;
 
 #[cfg(feature = "secure")]
 use embassy_crypto_rustcrypto as _;

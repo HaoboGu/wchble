@@ -36,12 +36,12 @@ mod bond;
 #[cfg(feature = "secure")]
 mod client_att;
 #[cfg(feature = "secure")]
-mod rng;
+use wchble_trouble::rng;
 #[cfg(feature = "privacy")]
 mod privacy;
 // HID needs embassy-time in both builds: the report tick is a Timer even when
 // the link is not encrypted, so the driver must always be installed.
-mod time_driver;
+use wchble_trouble::time_driver;
 
 #[cfg(feature = "secure")]
 use embassy_crypto_rustcrypto as _;

@@ -13,6 +13,7 @@ secure = [
     "trouble-host/security",
     "dep:embassy-crypto",
     "dep:embassy-crypto-rustcrypto",
+    "wchble-trouble/rng",
 ]
 accept-control = ["secure"]
 bond-fault = ["accept-control", "wchble/storage-fault"]
@@ -27,6 +28,7 @@ ch32-hal = { path = "../../../ch32-hal", features = [
     "rt",
 ], default-features = false }
 wchble = { path = "../..", features = ["ch32v208", "controller", "small-ram"] }
+wchble-trouble = { path = "../../crates/wchble-trouble", features = ["time-driver"] }
 qingke-rt = "0.8"
 qingke = "0.8"
 panic-halt = "1.0"

@@ -16,6 +16,7 @@ secure = [
     "trouble-host/security",
     "dep:embassy-crypto",
     "dep:embassy-crypto-rustcrypto",
+    "wchble-trouble/rng",
 ]
 # S3 acceptance control characteristic (`DEL!`, `WIPE`, `FALT`). Non-default
 # and never part of a product image: it lets any peer in range erase bonds.
@@ -36,6 +37,7 @@ conn-params-48 = []
 [dependencies]
 ch5xx-hal = { path = "../../../ch5xx-hal", features = ["ch585", "rt", "memory-x"], default-features = false }
 wchble = { path = "../..", features = ["ch585", "controller"] }
+wchble-trouble = { path = "../../crates/wchble-trouble", features = ["time-driver"] }
 qingke-rt = { version = "0.8.4", features = ["highcode"] }
 panic-halt = "1.0"
 static_cell = "2.1"

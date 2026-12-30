@@ -29,7 +29,7 @@ use {panic_halt as _, portable_atomic as _};
 
 mod diagnostics;
 mod gatt;
-mod time_driver;
+use wchble_trouble::time_driver;
 
 use diagnostics::{get, inc, put, trace_at};
 
