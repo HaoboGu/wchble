@@ -6,6 +6,51 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "host-self-test")]
+mod self_test;
+
+// Local to this firmware. Staging a Host ACL copies a whole TxAcl, even
+// for a short ATT reply. The flash memcpy pushed response preparation
+// past 200 us at 60 MHz. Keep both aligned and byte copies in SRAM.
+// SAFETY: RV32 C memcpy ABI. a0 returns the original destination. Only
+// caller-saved registers are clobbered. Word accesses require both
+// pointers aligned and four bytes remaining. No reads beyond the source.
+core::arch::global_asm!(
+    r#"
+    .pushsection .highcode, "ax"
+    .balign 4
+    .global memcpy
+    .type memcpy, @function
+memcpy:
+    mv   t0, a0
+    or   t1, a0, a1
+    andi t1, t1, 3
+    bnez t1, 3f
+    li   t1, 4
+    bltu a2, t1, 3f
+2:
+    lw   t2, 0(a1)
+    sw   t2, 0(t0)
+    addi a2, a2, -4
+    addi a1, a1, 4
+    addi t0, t0, 4
+    bgeu a2, t1, 2b
+3:
+    beqz a2, 5f
+4:
+    lbu  t2, 0(a1)
+    sb   t2, 0(t0)
+    addi a2, a2, -1
+    addi a1, a1, 1
+    addi t0, t0, 1
+    bnez a2, 4b
+5:
+    ret
+    .size memcpy, . - memcpy
+    .popsection
+"#
+);
+
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -48,9 +93,8 @@ const CONNECT_IND_POLL_LAG_US: u32 = 0;
 /// Kept at 0: the measured T_IFS correction lives entirely in that offset.
 const SCAN_RSP_POLL_LAG_US: u32 = 0;
 /// SCAN_RSP software deadline from the poll stamp less `SCAN_RSP_POLL_LAG_US`.
-/// Offset 100 gave ~141–144 µs on air (Android-blind per P4); 110 aims for the
-/// 148–151 µs band. Android's scan reassembly waits for this T_IFS response.
-const SCAN_RSP_IFS_OFFSET_US: u32 = 110;
+/// Like data responses, timestamp RX_DONE in SRAM before reading metadata.
+const SCAN_RSP_IFS_OFFSET_US: u32 = 120;
 
 /// Readable so a halted dump shows which lag this image used.
 #[no_mangle]
@@ -67,8 +111,9 @@ pub static SCAN_RSP_IFS_OFFSET: u32 = SCAN_RSP_IFS_OFFSET_US;
 const P5_SERVICE_UUID: u16 = 0xfff0;
 const P5_VALUE_UUID: u16 = 0xfff1;
 
-/// GATT counters: 0 reads, 1 writes, 2 notifies delivered, 3 other ATT,
-/// 4 last written u32, 5 disconnects after GATT attach.
+/// GATT counters: 0 reads, 1 writes, 2 notifications queued, 3 other ATT,
+/// 4 last written u32, 5 disconnect events, 6 GATT attaches, 7 last four Host
+/// disconnect reasons, newest in the low byte.
 #[no_mangle]
 #[used]
 pub static GATTSTATS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
@@ -91,8 +136,9 @@ static RX_DMA: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 // TX storage is static: a stop that cannot confirm idle must not free a frame
 // the LLE may still be reading (see `Radio::tx_basic`).
-static ADV_BUF: StaticCell<DmaBuf<64>> = StaticCell::new();
-static RSP_BUF: StaticCell<[u8; 39]> = StaticCell::new();
+// The link and advertiser never own the radio together. During advertising
+// reserve two disjoint, word-aligned regions for ADV_IND and SCAN_RSP.
+const ADV_BYTES: usize = 40;
 static TX_BUF: StaticCell<DmaBuf<MAX_PDU>> = StaticCell::new();
 static RADIO: StaticCell<Ch573Radio> = StaticCell::new();
 static RESOURCES: StaticCell<HostResources<DefaultPacketPool, 1, 1>> = StaticCell::new();
@@ -100,7 +146,7 @@ static SOFT: StaticCell<SoftRunner> = StaticCell::new();
 static STACK: StaticCell<BleStack> = StaticCell::new();
 /// Built from `main` into BSS: constructing on the advertise-task poll frame
 /// overflowed the CH573 executor stack.
-type GattServer = AttributeServer<'static, NoopRawMutex, DefaultPacketPool, 12, 1>;
+type GattServer = AttributeServer<'static, NoopRawMutex, DefaultPacketPool, 10, 1>;
 static GATT_STORAGE: StaticCell<[u8; 4]> = StaticCell::new();
 static GATT_SERVER: StaticCell<GattServer> = StaticCell::new();
 static GATT_VALUE: StaticCell<Characteristic<u32>> = StaticCell::new();
@@ -147,9 +193,10 @@ fn stat_add(slot: usize) {
 }
 
 /// Shared-link engine counters, separate from the example's own stage slots.
-/// Need ≥20 so `STAT_TX_OK`/`STAT_TX_LATE` (18/19) are visible on Android
-/// establishment failures; slots above the array are dropped by `Extras`.
-static LINKSTATS: [AtomicU32; 24] = [const { AtomicU32::new(0) }; 24];
+/// Keep through RX backpressure (31). Slot 0 is local to this example.
+#[no_mangle]
+#[used]
+pub static LINKSTATS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 
 /// Example-side extras for the shared Peripheral engine. No security, no
 /// persistence, no app future: the Host runs as a separate embassy task.
@@ -211,7 +258,7 @@ impl LinkExtras for Extras {
     fn note_start_req_queued(&mut self) {}
     fn note_start_rsp_queued(&mut self) {}
     fn diag_skipped_event(&mut self) {
-        self.stat_inc(63);
+        self.stat_inc(0); // Skipped events, distinct from shared slot 63 (bridge failure).
     }
 
     fn publish_x1(&mut self, _snapshot: &X1Snapshot) {}
@@ -277,11 +324,17 @@ impl EmbassyClock {
 }
 
 impl InstantUs for EmbassyClock {
+    // Keep the RX polling loop and the TX deadline on the same SRAM clock
+    // path. Inlining duplicates it into both flash and SRAM.
+    #[link_section = ".highcode"]
+    #[inline(never)]
     fn now_us(&self) -> u32 {
         // SAFETY: same single-threaded contract as `start`.
         let st = unsafe { &mut *self.state.get() };
         let raw = raw_ticks();
-        st.elapsed = st.elapsed.wrapping_add(u64::from(raw.wrapping_sub(st.last)));
+        st.elapsed = st
+            .elapsed
+            .wrapping_add(u64::from(raw.wrapping_sub(st.last)));
         st.last = raw;
         (st.elapsed.wrapping_mul(u64::from(st.micros_q32)) >> 32) as u32
     }
@@ -308,14 +361,27 @@ fn adv_delay_us() -> u32 {
     (x >> 8) % 10_001
 }
 
+// Only enter after rx_poll has serviced the payload event and reloaded
+// the counted window. Keep the final RX_DONE poll in SRAM so flash layout
+// and bookkeeping in rx_poll do not shift the scan response.
+#[link_section = ".highcode"]
+#[inline(never)]
+fn wait_rx_done(radio: &mut Ch573Radio, clock: &EmbassyClock, deadline: u32) -> u32 {
+    loop {
+        let done = radio.rx_state().done;
+        let now = clock.now_us();
+        if done || now.wrapping_sub(deadline) as i32 >= 0 {
+            return now;
+        }
+    }
+}
+
 #[embassy_executor::task]
 async fn controller_task(
     soft: &'static mut SoftRunner,
     radio: &'static mut Ch573Radio,
     clock: &'static EmbassyClock,
     rx: &'static mut DmaBuf<RX_DMA_MIN>,
-    adv_buf: &'static mut DmaBuf<64>,
-    rsp_buf: &'static mut [u8; 39],
     tx_buf: &'static mut DmaBuf<MAX_PDU>,
 ) -> ! {
     let mut next_tx = Instant::now();
@@ -397,7 +463,6 @@ async fn controller_task(
                         was_enabled = false;
                         adv_len = 0;
                     } else {
-                        stat(31, 0xfffc);
                         flush = Some(queue_unconfirmed_stop(soft));
                     }
                 }
@@ -405,7 +470,6 @@ async fn controller_task(
                     // Unconfirmed stop: the shared close did not run. Fail a
                     // pending HCI Reset, tell the Host the link ended, then park
                     // with the radio and buffers untouched.
-                    stat(31, 0xfffc);
                     flush = Some(queue_unconfirmed_stop(soft));
                 }
                 other => {
@@ -442,10 +506,22 @@ async fn controller_task(
         }
 
         stat(2, 1);
+        // Substitute a peer before arming RF and finish through the
+        // regular unconfirmed-stop notification and park path.
+        if cfg!(feature = "host-self-test") {
+            #[cfg(feature = "host-self-test")]
+            self_test::exercise(soft).await;
+            flush = Some(queue_unconfirmed_stop(soft));
+            continue;
+        }
+
+        // Each advertising exchange confirms stop before we reuse these
+        // bytes for the link. StopTimeout parks without touching the buffer.
+        let (adv_buf, rsp_buf) = tx_buf.0.split_at_mut(ADV_BYTES);
         if !was_enabled {
             was_enabled = true;
             next_tx = Instant::now();
-            if let Some(n) = soft.build_adv_pdu(&mut adv_buf.0) {
+            if let Some(n) = soft.build_adv_pdu(adv_buf) {
                 adv_len = n;
             }
             stat(3, adv_len as u32);
@@ -488,7 +564,7 @@ async fn controller_task(
             // SAFETY: `adv_buf` and `rx` stay alive and unchanged for the call;
             // the call either arms one counted window or stops the engine.
             let armed = unsafe {
-                radio.tx_then_listen_counted(clock, &adv_buf.0[..adv_len], None, &mut rx.0, 4_000)
+                radio.tx_then_listen_counted(clock, &adv_buf[..adv_len], None, &mut rx.0, 4_000)
             };
             if armed.is_err() {
                 stat_add(5);
@@ -507,12 +583,17 @@ async fn controller_task(
             let poll_deadline = clock.now_us().wrapping_add(3_000);
             let mut hit = None;
             let mut timed_out = false;
+            let mut done_at = None;
             while (clock.now_us().wrapping_sub(poll_deadline) as i32) < 0 {
                 // SAFETY: the window was armed above and is serviced here.
                 match unsafe { radio.rx_poll() } {
+                    RxPoll::Armed if radio.rx_payload_reloaded() => {
+                        done_at = Some(wait_rx_done(radio, clock, poll_deadline));
+                    }
                     RxPoll::Armed => {}
                     RxPoll::Done { len, crc_ok, .. } => {
-                        hit = Some((usize::from(len) + 2, crc_ok, clock.now_us()));
+                        let end = done_at.unwrap_or_else(|| clock.now_us());
+                        hit = Some((usize::from(len) + 2, crc_ok, end));
                         break;
                     }
                     RxPoll::Timeout => {
@@ -543,12 +624,15 @@ async fn controller_task(
                         match ConnectParams::parse(pdu, crc_ok, own, random) {
                             Ok(params) => {
                                 stat_add(33);
-                                stat(49, u32::from_le_bytes([
-                                    params.channel_map[0],
-                                    params.channel_map[1],
-                                    params.channel_map[2],
-                                    params.channel_map[3],
-                                ]));
+                                stat(
+                                    49,
+                                    u32::from_le_bytes([
+                                        params.channel_map[0],
+                                        params.channel_map[1],
+                                        params.channel_map[2],
+                                        params.channel_map[3],
+                                    ]),
+                                );
                                 stat(59, u32::from(params.channel_map[4]));
                                 // The link engine expects the radio to carry
                                 // the connection AA/CRC from the first event.
@@ -565,7 +649,7 @@ async fn controller_task(
                         // Scheduled SCAN_RSP at corrected_end + T_IFS, not a
                         // computed deadline after further poll work.
                         if soft.ll.adv.validate_scan_req(pdu, crc_ok) {
-                            if let Some(n) = soft.ll.adv.build_scan_rsp(&mut rsp_buf[..]) {
+                            if let Some(n) = soft.ll.adv.build_scan_rsp(rsp_buf) {
                                 let air_end = end.wrapping_sub(SCAN_RSP_POLL_LAG_US);
                                 let sent = unsafe {
                                     radio.tx_basic(
@@ -616,7 +700,9 @@ async fn controller_task(
             // handshake is never cut off by the hard cap.
             (terminate_at, finish) = link::budget_schedule(
                 clock.now_us(),
-                CONNECTION_BUDGET_US,
+                // Keep the diagnostic budget a data-only change. Folding
+                // the value here changes the flash polling loop layout.
+                *core::hint::black_box(&CONNECTION_BUDGET_US),
                 params.timeout,
                 params.interval,
             );
@@ -702,9 +788,7 @@ async fn advertise_task(
     ];
     // Non-empty SCAN_RSP so active scanners (incl. Android reassembly) get a
     // complete name after SCAN_REQ; timing still has to hit ~150 µs T_IFS.
-    let scan_data = [
-        0x09, 0x09, b'c', b'h', b'5', b'7', b'3', b'-', b'p', b'5',
-    ];
+    let scan_data = [0x09, 0x09, b'c', b'h', b'5', b'7', b'3', b'-', b'p', b'5'];
 
     let mut params = AdvertisementParameters::default();
     // Requested 50 ms; the radio task then adds 0-10 ms advDelay (about
@@ -735,9 +819,13 @@ async fn advertise_task(
                             Timer::after(Duration::from_millis(100)).await;
                             continue;
                         };
+                        gatt_add(6);
                         loop {
                             match gatt.next().await {
-                                GattConnectionEvent::Disconnected { .. } => {
+                                GattConnectionEvent::Disconnected { reason } => {
+                                    stat(16, 6);
+                                    let history = GATTSTATS[7].load(Ordering::Relaxed);
+                                    gatt_stat(7, (history << 8) | u32::from(reason.into_inner()));
                                     gatt_add(5);
                                     break;
                                 }
@@ -760,13 +848,16 @@ async fn advertise_task(
                                     }
                                     match event.accept() {
                                         Ok(reply) => {
-                                            let _ = reply.send().await;
+                                            reply.send().await;
                                             if pending_read {
                                                 gatt_add(0);
                                             } else if let Some((true, Some(v))) = pending_write {
                                                 gatt_add(1);
                                                 gatt_stat(4, v);
-                                                if value.notify(&gatt, &v, false).await.is_ok() {
+                                                // Trouble also returns Ok for an unsubscribed peer.
+                                                if value.should_notify(&gatt)
+                                                    && value.notify(&gatt, &v, false).await.is_ok()
+                                                {
                                                     gatt_add(2);
                                                 }
                                             } else {
@@ -778,7 +869,6 @@ async fn advertise_task(
                                             // treat a failed accept as fatal:
                                             // leave the session so the link drops.
                                             gatt_add(3);
-                                            gatt_add(5);
                                             break;
                                         }
                                     }
@@ -825,6 +915,7 @@ const fn parse_budget_secs(value: Option<&str>) -> u32 {
 
 /// Queues Disconnection Complete. The controller loop pumps it out, then parks.
 fn queue_unconfirmed_stop(soft: &mut SoftRunner) -> u16 {
+    stat(31, 0xfffc);
     // A pending or later HCI_Reset fails while the radio may still run.
     soft.unconfirmed_stop(UNCONFIRMED_STOP_REASON, HCI_HARDWARE_FAILURE);
     FLUSH_TICKS
@@ -853,7 +944,7 @@ fn init_resources() -> &'static mut HostResources<DefaultPacketPool, 1, 1> {
 #[inline(never)]
 fn init_gatt() -> (&'static GattServer, &'static Characteristic<u32>) {
     let storage = GATT_STORAGE.init([0u8; 4]);
-    let mut table: AttributeTable<'static, NoopRawMutex, 12> = AttributeTable::new();
+    let mut table: AttributeTable<'static, NoopRawMutex, 10> = AttributeTable::new();
     let mut gap = table.add_service(Service::new(0x1800u16));
     let _ = gap.add_characteristic_ro(0x2a00u16, &GAP_NAME);
     let _ = gap.add_characteristic_ro(0x2a01u16, &GAP_APPEARANCE);
@@ -931,12 +1022,12 @@ async fn main(spawner: Spawner) -> ! {
     stat(0, 6);
     stat(28, sp());
     let (gatt_server, gatt_value) = init_gatt();
+    #[cfg(feature = "host-self-test")]
+    self_test::set_handles(gatt_value);
     stat(0, 8);
 
-    let adv_buf = ADV_BUF.init(DmaBuf::zeroed());
-    let rsp_buf = RSP_BUF.init([0u8; 39]);
     let tx_buf = TX_BUF.init(DmaBuf::zeroed());
-    match controller_task(soft, radio, &CLOCK, rx, adv_buf, rsp_buf, tx_buf) {
+    match controller_task(soft, radio, &CLOCK, rx, tx_buf) {
         Ok(token) => spawner.spawn(token),
         Err(_) => stat(37, 2),
     }
@@ -981,4 +1072,3 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         core::hint::spin_loop();
     }
 }
-

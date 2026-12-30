@@ -33,16 +33,15 @@ Letter namespaces collide — always qualify them:
 
 ## Current baseline
 
-The connected CH57x bring-up board is **CH573**, with recorded probe
-`1a86:8010:5CED8F06E1D2`; verify the target and probe for each session.
+The CH57x bring-up target is **CH573**. Verify the target and probe for
+each session.
 A CH572 backend stub or historical plan does not identify the connected board
 or authorize CH572 hardware work.
 
-The current CH592 board is on WCH-Link probe `1a86:8010:2FC58F06B4A9`
-(`probe-rs info`: family CH59X, Chip ID `0x92000000`, detected CH592;
-re-checked 2026-12-22). The package variant and LED/button pins are not yet
-recorded. The older CH592 record naming `F93D8F067E10` is untrusted because
-that probe now maps to CH585.
+The CH592 board was re-checked on 2026-12-22 with `probe-rs info`
+(family CH59X, Chip ID `0x92000000`, detected CH592). The package variant
+and LED/button pins are not yet recorded. An older probe assignment
+now maps to CH585.
 
 - **CH592 support status (2026-12-28):** LE 1M Trouble Host GATT in
   `examples/ch592-trouble-adv` is board-verified with a CH585 central and
@@ -192,8 +191,7 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   `codegen-units = 1` (2026-12-19 split); board not verified. The dual-role
   crate split and the single-link peripheral split of 2026-12-19 have not
   been re-run on the board. Library-level long-run and supervision-timeout
-  recovery are the shared items above. Probe
-  `1a86:8010:7E238F0602BE`. Evidence root:
+  recovery are the shared items above. Evidence root
   `local-docs/results/ch32v208-parity-20261216/`.
 
 ### CH592
@@ -229,22 +227,25 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
   (`16,329 B` `.data+.bss` + `>16,976 B` stack) and is gated off as
   `SRAM-limited` on CH582's 32 KiB SRAM.
 
-### CH573 (paused)
+### CH573
 
-Work is paused. Two open Basic Peripheral items remain:
-
-- [ ] **Intermittent connection failures, disconnect panics, reconnect and
-  deadline expiry.** Causes of intermittent failures and historical
-  disconnect panics are unknown; reconnect and deadline expiry remain
-  unverified. 2026-12-22 host tests on Trouble `3aa6fd2` cover
-  `Connection::next()` / `GattConnection::next()` across disconnect without
-  panic, but do not close the board gap. Evidence notes:
-  `local-docs/results/ch573-p5-next-20261222/` (local).
+- [x] **P5 reconnect and budget expiry on Linux BlueZ (2026-12-30).**
+  nRF Sniffer showed unacknowledged late replies preceding supervision
+  timeout. SRAM polling and copying reduced the response delay. BlueZ
+  completed repeated read, subscribe, write, notify and read-back cycles.
+  With a 12 s budget the peripheral sent `0x13` on air and the Host saw
+  `0x16`. See the [P5 reconnect checks](examples/ch573-trouble-adv/README.md#reconnect-checks).
+- [ ] **Historical disconnect panics and longer runs.** The 2026-12-22
+  Trouble `3aa6fd2` tests covered `Connection::next()` and
+  `GattConnection::next()` across disconnect without panic. The earlier
+  panic without an attribute server still lacks a confirmed cause.
+  Longer holds and other centrals need separate coverage.
 - [ ] **Host notification after an unconfirmed stop (`StopTimeout`).** Since
   `91387c3` the example parks on an unconfirmed stop (shared stop-confirm
-  rule). Review fixes notify the Host with Disconnection Complete `0x1f` and
-  are host-tested; the path has not been observed on hardware and is not
-  board-injectable with the current stop hook. See
+  rule). The 2026-12-30 `host-self-test` image on CH573 delivered
+  Disconnection Complete `0x1f` to Trouble and parked after flushing the
+  queue. The test injected the controller decision at the bridge. An actual
+  RF stop timeout remains unobserved. See
   [CH573 P4 / P5 notes](#ch573-p4--experimental-delivery-and-remaining-acceptance).
 
 ---
@@ -417,7 +418,8 @@ follow-ups and no longer block P4; they are summarized under Deferred.
 **P5 (started 2026-12-05):** Host example `examples/ch573-trouble-adv` —
 macOS and Android GATT discover/read/write/notify board-verified
 (2026-12-17/18). Android advertisement visibility root cause was SCAN_RSP
-(2026-12-18). Active open items are the two CH573 gates above. Work paused.
+(2026-12-18). Linux BlueZ reconnect and finite-budget termination passed
+on 2026-12-30. The CH573 checklist above tracks the remaining work.
 
 ---
 
