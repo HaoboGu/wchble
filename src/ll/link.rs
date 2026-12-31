@@ -1184,7 +1184,16 @@ impl<E: AesEngine> Session<E> {
     }
 }
 
-/// Arm RX, wait for this exchange's frame and stop after reception.
+// Only encrypted data can use the four extra MIC octets.
+fn rx_air_limit(rx_encrypted: bool) -> usize {
+    if rx_encrypted {
+        MAX_ENCRYPTED
+    } else {
+        usize::from(crate::ll::dle::MAX_LENGTH_FIELD)
+    }
+}
+
+/// Arm RX for an unencrypted frame and stop after reception.
 ///
 /// # Safety
 ///
@@ -1215,6 +1224,7 @@ pub unsafe fn receive<H: LinkHost, R: LinkRadio, C: InstantUs>(
             capture_timeout_us,
             arm_times,
             false,
+            rx_air_limit(false),
         )
     }
 }
@@ -1282,6 +1292,7 @@ unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
     capture_timeout_us: u32,
     arm_times: &mut [u32; 2],
     for_response: bool,
+    air_limit: usize,
 ) -> RxResult {
     radio.clear_rx_status();
     let now = clock.now_us();
@@ -1335,7 +1346,7 @@ unsafe fn receive_window<H: LinkHost, R: LinkRadio, C: InstantUs>(
     let len = usize::from(rx.0[1]) + 2;
     let air_len = rx.0[1];
     host.note_rx_frame(len);
-    if len > MAX_ENCRYPTED + 2 {
+    if len > air_limit + 2 {
         if !crc_ok {
             // Matching AA still establishes the link (§4.5); the payload is
             // unusable but the header Length is what the anchor must assume.
@@ -1529,12 +1540,15 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     }
     // Once inside the Host guard, stay in this tight RF wait like P3.
     let prepare = s.conn.rx_start_us().wrapping_sub(100);
-    // On CH573, staging a Host ACL and copying a long fragment after RX
-    // misses the response deadline. Use the existing pending slot while
-    // there is still at least 100 us of idle time before RF preparation.
+    // On CH573 and CH592, staging a Host ACL and copying a long fragment
+    // after RX can miss the response deadline. Use the existing pending slot while
+    // more than 100 us remain before both RF preparation and expiry.
     // Leave fragmentation, control priority and SN ownership to the usual
     // post-RX path. Encryption has its own prefetch and counter rules.
-    #[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+    #[cfg(all(
+        any(feature = "ch573-dle", feature = "ch592"),
+        not(feature = "ch573-legacy-ll")
+    ))]
     if s.link.tx_max_payload() > LL_LEGACY_PAYLOAD
         && !encryption_supported(s)
         && !s.pending_host.is_active()
@@ -1581,6 +1595,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 capture_us,
                 &mut arm_times,
                 true,
+                rx_air_limit(s.rx_encrypted),
             )
         };
         #[cfg(all(feature = "ch573-miss-snapshot", target_arch = "riscv32"))]

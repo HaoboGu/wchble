@@ -1,8 +1,10 @@
 # ch592-trouble-adv
 
-CH592 Host bring-up image. A `SoftRunner` controller plus Trouble Host drives
-legacy advertising and a small GATT server. This is the `small-ram` path used
-by `ch573-trouble-adv`, on the 26 KiB CH592.
+Single-link, unencrypted Trouble GATT peripheral for the 26 KiB CH592.
+`BleResources` holds the controller, session and DMA buffers. The shared
+`PeripheralRunner` schedules the radio from the free-running SysTick counter.
+An `IdleHook` pumps HCI and polls Trouble between events, leaving a 2 ms
+guard before radio deadlines. No timer interrupt drives the Host.
 
 The advertising loop sends legacy connectable and scannable `ADV_IND`.
 Trouble requests the scan-only advertising filter (policy `0x01`). The
@@ -20,30 +22,251 @@ LLE completion in the TX phase. After a confirmed stop, any submitted
 response is eligible for a CRC-valid peer NESN ACK. A missing hardware
 completion keeps the PDU queued unless the peer acknowledges it.
 
-The connection budget reserves one supervision timeout plus four connection
-intervals before the 30-minute cap to request `LL_TERMINATE_IND`. The peer
-gets reason `0x13` and a peer ACK closes locally with `0x16`. A running
-`T_terminate` may extend past the cap and expires with `0x22`. If the cap is
-reached before a terminate PDU is queued, the example falls back to a local
-close. The task parks if the radio cannot confirm idle.
+One finite budget covers all connections and advertising. The runner
+reserves one supervision timeout plus four intervals for termination.
+It sends `LL_TERMINATE_IND` with reason `0x13` and reports `0x16` locally
+after the ACK. A pending termination can extend past the budget and expire
+with `0x22`. Normal peer disconnects and supervision timeouts return to
+1M advertising while time remains. A failed radio stop parks with the
+DMA storage intact.
 
 CH592 is QingKe V4C. The current HAL selects the V3C runtime, which writes
 `CORECFGR` `0x25`. On this board that leaves `mstatus.MIE` set after a CSR
 `0x800` mask. The example writes the vendor value `0x1f` before `hal::init`.
 
-## Build
+## Build and exercise
+
+Build from this directory for `riscv32imac-unknown-none-elf`. The default
+budget is 120 s. Select one duration per build.
+
+| Features | Budget | Purpose |
+| --- | ---: | --- |
+| `short-run` | 30 s | Quick check of the original four-byte value |
+| `short-run,dle` | 30 s | Check fixed-length writes and notifications |
+| `short-run,dle,phy-peer` | 30 s | Long GATT values, peer selects the PHY |
+| `long-run,dle` | 360 s | Initial connection and ten reconnects |
+| `long-run-1800,dle` | 1,800 s | Fixed Host budget including advertising |
+| `hold-1800,dle` | 1,830 s | Adds 30 s to the long budget for setup and shutdown around a full 1,800 s connected hold |
+
+The controller advertises LE 2M, DLE and CSA #2 in every build. The Host
+requests 2M unless `phy-peer` is selected. The default characteristic starts
+at `0x2a` (little-endian u32). `dle` changes it to 244 zero bytes. With ATT
+MTU 247, a Write Request or notification then occupies 251 LL payload
+octets including the L2CAP and ATT headers. A Read Response occupies 249.
+The controller reserves four additional octets for a possible MIC.
+
+The characteristic supports whole-value Write Requests (4 bytes by
+default, 244 with `dle`). Only an exact-length request updates the
+attribute, successful write count and last value or length. It queues
+a notification if subscribed. Use ATT MTU 247 for the 244-byte value.
+
+| Incoming ATT operation | Result |
+| --- | --- |
+| Write Command (`0x52`) | Ignored silently. The characteristic does not offer Write Without Response. |
+| Short Write Request (`0x12`) | Application error `0x80` for an incomplete value |
+| Write Request exceeding attribute capacity | Invalid Attribute Value Length (`0x0D`) |
+| Prepare Write (`0x16`) | Request Not Supported (`0x06`). Queued writes are disabled. |
+
+For Linux BlueZ, install Bleak and set `ADDRESS` to the example random-static
+address. `RAND_ADDR` stores the six bytes in little-endian order. Reverse
+the array and format each byte as two hex digits separated by colons for
+BlueZ. The script only normalizes letter case. Start each test
+after a fresh reset of the matching firmware. For example, build with
+`cargo build --locked --release --features long-run,dle`, flash it and run
+the first command. Use `hold-1800,dle` for the second. Use `short-run` and
+`short-run,dle` respectively for the two length checks. They require
+Bleak 3.0 or newer and BlueZ with `AcquireNotify` to keep read responses
+out of the notification callback.
 
 ```sh
-cd examples/ch592-trouble-adv
-cargo build --release
+python3 tools/reconnect.py --address "$ADDRESS" --dle --cycles 11
+python3 tools/reconnect.py --address "$ADDRESS" --dle --hold 1800 --wait-close 45
+python3 tools/reconnect.py --address "$ADDRESS" --check-lengths --wait-close 40
+python3 tools/reconnect.py --address "$ADDRESS" --dle --check-lengths --wait-close 40
 ```
 
-The target is `riscv32imac-unknown-none-elf`.
+The client verifies the previous value on each connection, subscribes,
+writes a new pattern, checks the notification and reads the value back.
+During a hold it checks the value every 30 s. Use an nRF Sniffer to verify
+PHY, LL lengths and inter-frame spacing independently of ATT. Check CSA #2
+against the access address, event counter and channel map at each instant.
+
+With `--check-lengths`, the client inverts the stored bytes and attempts
+a 3-byte command, a 3-byte request and a write one byte over capacity.
+After each attempt it checks for unexpected notifications and reads back
+the entire previous value. It then performs the normal successful write.
+At MTU 247, BlueZ sends 5 bytes as a Write Request and 245 bytes as a
+Prepare Write. Only the 5-byte test exercises ordinary request overflow.
+
+Check the capture as well. A client sending a command does not wait for
+an ATT response. After `0x52` the next ATT exchange should be the client's
+read (`0x0A`) and its response (`0x0B`). Require no intervening Error
+Response (`0x01`), Write Response (`0x13`) or notification (`0x1B`).
+For one cycle without a hold, expect five reads, one successful write and
+one notification in the firmware counters.
+
+## Reading a completed run
+
+Do not read SWD during radio activity. Reset, wait out the full budget and
+any pending termination, take one SRAM snapshot, then reset. Resolve symbols
+from the exact ELF. Require `P5STATS[0] == 3` before accepting counters
+(`2` running, `4` scan response build failure, `5` radio fault).
+
+| Symbol | Word indices |
+| --- | --- |
+| `P5STATS` | 7 last HCI failure, 64 accepts, 65 skipped events, 66 CSA algorithm, 67/68 TX/RX PHY, 69/70 negotiated octets, 71/72 largest LL payloads, 73 elapsed µs. Words 66–72 describe the last link. |
+| `GATTSTATS` | 0 reads, 1 writes, 2 notifications queued, 3 other ATT, 4 last value or length, 5 disconnects, 6 errors, 7 last four reason codes (newest in low byte) |
+| `LINKSTATS` | 16 events, 19 late TX, 20 TX errors, 24 duplicates, 25 retransmissions, 28 termination ACKs, 29 supervision timeouts, 31 RX backpressure, 37 last close reason, 62 unconfirmed TX, 63 bridge failures |
+
+`--wait-close` only waits for the disconnect callback. For a single-link
+hold, also require a local Host reason of `0x16` (low byte of
+`GATTSTATS[7]`), one termination ACK (`LINKSTATS[28]`) and zero supervision
+timeouts (`LINKSTATS[29]`).
+
+## Peripheral measurements
+
+CH592 board and Linux BlueZ, unencrypted.
+
+### Write Command and Write Request checks
+
+In a 30 s default-value run, the sniffer saw the 3-byte command followed
+by a read, with no intervening ATT response or notification. The 3-byte
+and 5-byte Write Requests returned `0x80` and `0x0D` respectively. All
+three read-backs retained the initial value. The subsequent 4-byte write,
+notification and read-back succeeded. The firmware counted five reads,
+one write, one notification and a local close (`0x16`).
+
+With `short-run,dle`, two LE 2M connections completed the same checks.
+The board counted ten reads, two writes and two notifications. The sniffer
+followed the second connection. The command was silent, the short request
+returned `0x80` and the 245-byte write used Prepare Write (`0x06`). The
+previous 244-byte pattern survived all three attempts. The next successful
+write and notification each occupied 251 LL payload octets.
+
+With `short-run,dle,phy-peer` on LE 1M, the same command and request
+checks passed. The board counted five reads, one write, one notification
+and one local close. The sniffer saw no response to the command. All
+three runs parked at stage 3 with zero late TX, supervision timeouts,
+bridge failures or Host errors.
+
+### Earlier fixed-length builds at `1ca34f9`
+
+These images still returned `0x0D` for short requests. The default build
+(`64b9b588c699`) also sent an Error Response to a 3-byte Write Command.
+
+With the first fixed-length check, the `4d45e8a7050b` image of
+`short-run,dle` accepted a 244-byte write and sent one matching notification.
+BlueZ received `0x0D` for a 3-byte Write Request and `0x06` for the Prepare
+Write used for 245 bytes. Both read-backs retained the full pattern. At
+stage 3 the board reported four reads, one write, one notification, last
+length 244 and zero Host errors. The Host saw `0x16` with one termination
+ACK and no supervision timeout.
+
+In a separate two-connection run of the same image, the sniffer captured
+two 251-byte Write Requests, two 251-byte notifications and eight 249-byte
+Read Responses on LE 2M. The board counted two writes and two notifications.
+CSA #2 matched 207/207 captured events. Peripheral replies measured 149–151 µs.
+
+With `phy-peer` (`5856886dc088`) on LE 1M, the same check produced four
+reads, one write and one notification, followed by a local close with one
+termination ACK. The sniffer recorded one 251-byte notification and 579 replies at
+149–150 µs. CSA #2 matched 534/534 captured events. The default four-byte
+build also passed two cycles after the change.
+
+### Earlier peripheral measurements
+
+The following runs used the images before the length check.
+The captured DLE exchanges used 2,120 µs in both directions. Shorter LE 2M
+time grants are tracked in [#107](https://github.com/ch32-rs/wchble/issues/107).
+
+The four-byte image passed two
+connect/read/write/notify/read-back/disconnect cycles. A 360 s DLE run
+completed its initial connection and **10/10 reconnects** without resetting
+the board. The Host counted 11 accepts, 11 disconnects, 22 reads, 11 writes,
+11 notifications and zero errors. There were 933 connection events, 10
+duplicates and 11 retransmissions. Late TX, TX errors, RX backpressure,
+supervision timeouts and bridge failures were all zero.
+
+An nRF Sniffer followed eight of those eleven links. The table counts
+CRC-good peripheral replies with direction metadata. The channel check
+counts distinct captured nonzero connection events, using the access
+address and applying each captured channel-map update at its instant.
+
+| Capture | Replies | T_IFS | LL payloads on air | CSA #2 matches |
+| --- | ---: | ---: | --- | ---: |
+| 1M, `phy-peer`, 30 s | 560 | 149–150 µs | 251 B write and notification, 249 B read responses | 527/527 |
+| 1M before switch, 360 s run | 133 | 149–150 µs | Feature, length and PHY procedures | 680/680 across both PHYs |
+| 2M after switch, 360 s run | 644 | 149–151 µs | Eight 251 B writes, eight 251 B notifications, sixteen 249 B read responses | included above |
+
+The 1M capture shows the peripheral's termination at event 531. The Host
+reported `0x16` and the run parked at 30 s. This run had zero late TX.
+A separate 1M run with the same image recorded one late TX and completed
+GATT and termination. No matching connection capture was available for it.
+
+A separate diagnostic image suppressed data-channel RX after the first
+GATT cycle until the link closed. The board counted one supervision
+timeout (`0x08`), resumed advertising, completed another GATT cycle and
+closed locally at the budget (`0x16`). The Host reported four reads, two
+writes, two notifications and no errors. The fault injector is local only.
+
+With `hold-1800,dle`, BlueZ completed all 60 scheduled reads, the last
+at 1,800.11 s after the initial GATT cycle. The board counted 62 reads
+in total and 37,466 events in one connection (1,826.53 s). It terminated
+locally with `0x16` and parked at 1,830.00 s. There were 198 duplicates,
+208 retransmissions and zero late TX, TX errors, supervision timeouts,
+RX backpressure, bridge failures or Host errors. The first 110 s of
+capture matched CSA #2 on 2,210/2,210 events. Peripheral replies measured
+148–151 µs, including 150 µs for the 251-byte notification.
+
+### SRAM and stack
+
+The RAM limit is `0x20006800`. The linker enforces an 11 KiB minimum gap.
+The peak is the distance from the top of RAM to the first changed word
+above the untouched `0x5aa55aa5` paint. The table reports bytes and
+identifies each measured ELF by its SHA-256 prefix.
+
+| Image | ELF | `_ebss` | Gap | Peak | Remaining |
+| --- | --- | --- | ---: | ---: | ---: |
+| `short-run` command and request checks | `853f51ab7971` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
+| `short-run,dle` command and request checks | `3a50d01e2610` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
+| `short-run,dle,phy-peer` command and request checks | `eaf4dc9b636e` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
+| `short-run` fixed-length check | `64b9b588c699` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
+| `short-run,dle` fixed-length check | `4d45e8a7050b` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
+| `short-run,dle,phy-peer` fixed-length check | `5856886dc088` | `0x200038ec` | 12,052 | 9,104 | 2,948 |
+| `short-run` | `e11d02efa0fc` | `0x200037fc` | 12,292 | 8,816 | 3,476 |
+| `short-run,dle,phy-peer` | `44b505c34ff9` | `0x200038ec` | 12,052 | 9,056 | 2,996 |
+| `long-run,dle` stack audit build | `3b16a08766ae` | `0x200038ac` | 12,116 | 9,056 | 3,060 |
+| RX loss diagnostic | `5a70a9bcbcaf` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
+| `hold-1800,dle` | `64280ca36546` | `0x200038ec` | 12,052 | 9,040 | 3,012 |
+
+The 360 s image used `-Zemit-stack-sizes` with a rebuilt core. Its
+`.highcode` and `.highcode_mem` were 2,452 and 1,240 bytes. The other
+release images used the prebuilt core and 2,452 and 1,312 bytes. The
+ELF places `transmit`, `respond`, `queue_next_host_fragment`, `memcpy`
+and `memset` in RAM.
+
+For the static audit, inspect `llvm-readelf --stack-sizes --demangle` on
+a build with `-Zemit-stack-sizes` and check call edges and SP adjustments
+in each measured ELF with `llvm-objdump -d -C`. The 360 s image's sampled
+nested dispatch path totals 9,536 B including `main` (5,520),
+`run_connection` (160), idle hook (32), controller pump (1,680),
+dispatch (608), reset helpers (48), bridge retirement (1,152) and channel
+send (336). The corresponding prebuilt-core path totals 9,520 B. The earlier
+1M image's Host poll path reaches 9,760 B including the 2,192 B joined future
+poll and 880 B RX poll.
+
+For the command and request checks, `-Zemit-stack-sizes` with the prebuilt
+core and the disassembled prologues agree on a 9,296 B dispatch path for
+the default value and 9,520 B for both DLE images. The earlier fixed-length
+builds at `1ca34f9` had the same sampled sums for `short-run` and
+`short-run,dle`. The earlier `phy-peer` Host poll path totaled 9,808 B
+including the 2,240 B joined future poll. These sums describe individual
+call paths. The watermark measures the actual run.
 
 ## Board result for the register fixes through 591ef5e
 
-CH592 probe `1a86:8010:2FC58F06B4A9`, Chip ID `0x92000000`, with a OnePlus
-CPH2411 central on LE 1M. The six attempts produced five accepted links, all with the
+A CH592 board connected to an Android central on LE 1M. The six attempts
+produced five accepted links, all with the
 requested parameters (48.75 ms interval, latency 0, 5 s supervision timeout).
 All five connected and completed service discovery. The phone and board
 each recorded five successful GATT reads and five writes.
@@ -108,20 +331,10 @@ closed with supervision timeout `0x08`. The board counted 25 RX packets
 over 133 events and zero GATT reads and writes. ELF SHA-256
 `15ca3ba99032b0459e9a5a1f49e1cbb1d322a65edcae7e8e9485bab23be169a7`.
 
-## CI coverage
-
-The [CI workflow](../../.github/workflows/ci.yml) runs shared Host library
-tests and native Trouble, secure and HID fixtures. The shared LL tests
-simulate a missing completion, peer ACK, supervision timeout and a fresh
-session with a fake radio. CI also links nine release example configurations
-across CH585, CH592, CH573 and CH32V208, including the CH592 and CH573
-`small-ram` Host examples. The firmware jobs finish at linking.
-
 ## Limits
 
-Board coverage is limited to LE 1M. LE 2M, DLE, the 30-minute duration,
-failed stops and CH592 as an active scanner remain unverified. Peer receipt
-with a naturally missing hardware completion also remains unverified. The
-CH585 receiver verified CRC and PDU bytes in the sampled responses. An LLE
-completion indicates a local hardware event. Peer acknowledgment depends
-on receiving a valid NESN.
+CI runs Host and LL tests and links the default and selected acceptance
+images. RF results require hardware. Natural loss of a TX completion with
+peer receipt and a physical stop failure remain unverified. The diagnostic
+variants above injected faults. Security, privacy and Central operation
+are outside this example.
