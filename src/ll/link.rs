@@ -1582,7 +1582,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     // Leave fragmentation, control priority and SN ownership to the usual
     // post-RX path. Encryption has its own prefetch and counter rules.
     #[cfg(all(
-        any(feature = "ch573-dle", feature = "ch592"),
+        any(feature = "ll-packet-128", feature = "ch592"),
         not(feature = "ch573-legacy-ll")
     ))]
     if s.link.tx_max_payload() > LL_LEGACY_PAYLOAD

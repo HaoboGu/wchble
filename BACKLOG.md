@@ -209,6 +209,10 @@ X3.5c item) — superseded by Phase 1 C3 bonded-reconnect PASS evidence.
 - [x] **Secure peripheral.** [Secure peripheral](examples/ch592-secure/README.md#board-checks) covers
   LESC Just Works, reboot persistence, local RPA rotation and 10/10
   encrypted reconnects with a static advertiser and peer RPA filtering.
+- [x] **Peripheral HID keyboard.** [CH592 keyboard](examples/ch592-hid-keyboard/README.md)
+  covers Linux BlueZ Report and Boot reconnects, LED writes, suspend and
+  resume on plain and encrypted links. Bonded CCCDs survive disconnect in
+  RAM. After reset the client subscribes again.
 - [ ] **Bonded reconnect to local RPA.** After reset the Linux BlueZ scan
   found a device by name. Identity resolution remains unconfirmed. The
   connection timed out with no addressed CONNECT_IND observed. Recheck

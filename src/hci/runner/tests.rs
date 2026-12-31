@@ -803,7 +803,7 @@ fn dle_commands_report_the_maximum_and_store_the_suggestion() {
         runner.serve_one().await;
         let tx = if cfg!(feature = "ch573-legacy-ll") {
             27
-        } else if cfg!(feature = "ch573-dle") {
+        } else if cfg!(feature = "ll-packet-128") {
             124
         } else if cfg!(feature = "ch592") {
             251

@@ -92,15 +92,16 @@ memmove in Flash saves 804 B in the measured profile.
 Use `-Zemit-stack-sizes` on the firmware target, inspect the ELF with
 `llvm-readelf --stack-sizes --demangle` and cross-check the linked calls,
 tail jumps and stack-pointer adjustments with `llvm-objdump -d -C`.
-The direct call estimate is 10,976 B (10,992 B from prologues). It
+The direct call estimate is 10,448 B (10,464 B from prologues). It
 includes the peripheral pairing path through bond update, address
 resolution and fallback AES. This is an estimate, since indirect calls
 and runtime branches also affect depth. Individual frames include main
-(4,688 B), RX polling (560 B), peripheral pairing input (1,824 B),
+(4,160 B), RX polling (560 B), peripheral pairing input (1,824 B),
 P-256 shared secret (368 B) and scalar multiplication (448 B).
 The executor polls RX, TX, control and GATT separately so RX does not
 nest under the GATT polling frame. Four packets and three outbound queue
-slots allow the public key and confirm to be queued together.
+slots allow the public key and confirm to be queued together. The
+single-peer write queue now lives only in the save path, outside SMP.
 
 After reset, wait for the entire budget plus startup and shutdown margin.
 Read SRAM once after parking, then reset. Never poll a live radio over
@@ -111,7 +112,7 @@ remainder.
 
 ## Board checks
 
-### Enrollment recovery checks
+### Enrollment recovery checks before the keyboard port
 
 A local diagnostic build on CH592 replaced the restored Host bond with
 a temporary key for the same identity and removed that key before

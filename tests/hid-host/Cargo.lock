@@ -386,6 +386,7 @@ dependencies = [
  "embassy-time-driver",
  "heapless",
  "portable-atomic",
+ "static_cell",
  "trouble-host",
  "wchble",
 ]

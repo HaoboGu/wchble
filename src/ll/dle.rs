@@ -5,10 +5,10 @@ use crate::crypto::BLE_MIC_LEN;
 
 /// Storage ceiling including the MIC. CH592 reserves all 255 on-air
 /// octets so its LL_LENGTH fields can describe 251 plaintext octets.
-#[cfg(not(any(feature = "ch573-legacy-ll", feature = "ch573-dle")))]
+#[cfg(not(any(feature = "ch573-legacy-ll", feature = "ll-packet-128")))]
 pub const LL_MAX_PAYLOAD: u16 = if cfg!(feature = "ch592") { 255 } else { 251 };
 /// Cap both directions to one Host ACL payload plus MIC storage.
-#[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+#[cfg(all(feature = "ll-packet-128", not(feature = "ch573-legacy-ll")))]
 pub const LL_MAX_PAYLOAD: u16 =
     (crate::hci::transport::HCI_PACKET_CAPACITY - 4 + BLE_MIC_LEN) as u16;
 /// The CH573 keyboard reserves a legacy payload plus space for the MIC.
@@ -366,9 +366,9 @@ impl<'a> HostAclFragmenter<'a> {
 mod tests {
     use super::*;
 
-    #[cfg(all(feature = "ch573-dle", not(feature = "ch573-legacy-ll")))]
+    #[cfg(all(feature = "ll-packet-128", not(feature = "ch573-legacy-ll")))]
     #[test]
-    fn ch573_bounds_both_directions_to_one_acl_packet() {
+    fn bounds_both_directions_to_one_acl_packet() {
         let mut dle = DataLength::new();
         dle.set_local_tx(251, 2120);
         assert_eq!(dle.tx_payload(), 27);
