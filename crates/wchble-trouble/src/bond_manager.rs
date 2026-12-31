@@ -915,6 +915,32 @@ mod tests {
     }
 
     #[test]
+    fn single_snapshot_survives_defer_and_retry_without_a_resident_queue() {
+        let mut mgr = with_irk();
+        let state = SingleBond::new(&[]).unwrap();
+        let bond = sample_bond();
+        assert!(state.confirm(&bond));
+        let clock = StepClock::new(1_000);
+        assert_eq!(
+            state.flush(&mut mgr, &clock, Some(21_000)),
+            FlushResult::Deferred
+        );
+        assert!(state.has_pending());
+        mgr.bond_store.region().fail_next_erase = true;
+        assert!(matches!(
+            state.flush(&mut mgr, &clock, None),
+            FlushResult::Error(_)
+        ));
+        assert!(state.has_pending());
+        assert!(!state.reconcile(true, |_| unreachable!()));
+        assert_eq!(state.flush(&mut mgr, &clock, None), FlushResult::SavedBonds);
+        assert!(!state.has_pending());
+        assert_eq!(state.flush(&mut mgr, &clock, None), FlushResult::Idle);
+        mgr.load_boot_strict();
+        assert!(state.verified(&[bond], mgr.boot_bonds()));
+    }
+
+    #[test]
     fn exhausted_writes_are_sticky_even_with_an_older_bond() {
         let mut mgr = enrolled();
         let state = SingleBond::new(&[]).unwrap();

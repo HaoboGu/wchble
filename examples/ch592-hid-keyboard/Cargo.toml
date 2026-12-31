@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "ch592-hid-keyboard"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+short-run = []
+long-run = []
+default = ["secure"]
+secure = ["dep:p256-min", "trouble-host/security", "wchble-trouble/bond-manager", "ch5xx-hal/flash"]
+demo-key = []
+
+[dependencies]
+ch5xx-hal = { path = "../../../ch5xx-hal", features = ["ch592", "rt", "memory-x", "highcode"], default-features = false }
+wchble = { path = "../..", features = ["ch592", "controller", "small-ram-highcode", "ll-packet-128"] }
+wchble-trouble = { path = "../../crates/wchble-trouble", features = ["time-driver", "aes-ch592", "rng"] }
+p256-min = { optional = true, path = "../../crates/p256-min", features = ["embassy-crypto"] }
+trouble-host = { path = "../../../trouble/host", default-features = false, features = [
+    "peripheral", "gatt", "default-packet-pool-size-4", "default-packet-pool-mtu-128",
+] }
+embassy-sync = { version = "0.8", default-features = false }
+embassy-time = { version = "0.5.1", features = ["tick-hz-1_000_000"] }
+qingke-rt = "0.8"
+portable-atomic = { version = "1.11", features = ["critical-section"] }
+static_cell = "2.1"
+
+[profile.release]
+strip = false
+lto = "thin"
+opt-level = "s"
+
+[profile.release.package.trouble-host]
+opt-level = "z"
+
+[profile.release.package.p256-min]
+opt-level = 3

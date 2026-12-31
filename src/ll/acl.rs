@@ -18,7 +18,7 @@ pub struct AclFragment {
 }
 
 /// Storage limit including the MIC (255 octets on CH592, 251 by default, 128 with
-/// `ch573-dle`, 31 with
+/// `ll-packet-128`, 31 with
 /// `ch573-legacy-ll`). [`LinkSequence::set_max_payloads`] applies the
 /// negotiated per-link limits within this bound.
 pub const MAX_LEGACY_PAYLOAD: usize = crate::ll::enc::MAX_ENCRYPTED;

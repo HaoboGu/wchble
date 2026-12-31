@@ -1341,7 +1341,7 @@ mod tests {
         assert!(!ctrl.data_length.negotiated());
     }
 
-    #[cfg(feature = "ch592")]
+    #[cfg(all(feature = "ch592", not(feature = "ll-packet-128")))]
     #[test]
     fn dle_wire_fields_exclude_extra_mic_storage() {
         for (rx, tx) in [(252, 255), (255, 252)] {

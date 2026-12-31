@@ -1445,7 +1445,7 @@ fn bad_crc_retransmits_the_outstanding_pdu_and_acks_only_once() {
 }
 
 #[cfg(all(
-    any(feature = "ch573-dle", feature = "ch592"),
+    any(feature = "ll-packet-128", feature = "ch592"),
     not(feature = "ch573-legacy-ll")
 ))]
 #[test]
@@ -1489,7 +1489,7 @@ fn dle_prefetch_survives_missed_rx_without_consuming_the_ack() {
 }
 
 #[cfg(all(
-    any(feature = "ch573-dle", feature = "ch592"),
+    any(feature = "ll-packet-128", feature = "ch592"),
     not(feature = "ch573-legacy-ll")
 ))]
 #[test]

@@ -96,7 +96,9 @@ hci-packet-128 = []
 ch573-legacy-ll = ["ch573", "small-ram", "hci-packet-128"]
 # Match CH573 DLE link storage to one 128-byte HCI packet, including
 # its four-byte ACL header. The legacy profile takes precedence.
-ch573-dle = ["ch573", "small-ram", "hci-packet-128"]
+ch573-dle = ["ch573", "ll-packet-128"]
+# Bound data-channel buffers to 124 plaintext octets plus MIC.
+ll-packet-128 = ["small-ram", "hci-packet-128"]
 # Four concurrent links (1 peripheral + 3 central). Requires the larger
 # non-small-ram HCI rings; not available together with `small-ram`.
 multi-link = []

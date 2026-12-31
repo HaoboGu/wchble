@@ -5,7 +5,7 @@ use super::*;
 /// Authoritative enrollment and write queue for a single-peer peripheral.
 pub struct SingleBond {
     confirmed: Cell<Option<PersistedBond>>,
-    queue: BondQueue,
+    retries: Cell<u8>,
     awaiting_save: Cell<bool>,
     failed: Cell<bool>,
 }
@@ -15,12 +15,12 @@ impl SingleBond {
     pub fn new(records: &[PersistedBond]) -> Option<Self> {
         let confirmed = match records {
             [] => None,
-            [one] if one.is_bonded && one.security_level != 0 => Some(*one),
+            [one] if one.is_bonded && matches!(one.security_level, 1 | 2) => Some(*one),
             _ => return None,
         };
         Some(Self {
             confirmed: Cell::new(confirmed),
-            queue: BondQueue::new(),
+            retries: Cell::new(0),
             awaiting_save: Cell::new(false),
             failed: Cell::new(false),
         })
@@ -28,7 +28,7 @@ impl SingleBond {
 
     /// A queued write can span a disconnect when the radio has tight deadlines.
     pub fn has_pending(&self) -> bool {
-        self.queue.has_pending()
+        self.awaiting_save.get()
     }
 
     /// Acknowledge the exact snapshot only after the manager has verified its
@@ -39,15 +39,32 @@ impl SingleBond {
         clock: &T,
         deadline: Option<u32>,
     ) -> FlushResult {
-        let result = manager.flush(&self.queue, clock, deadline);
-        if self.awaiting_save.get() && !self.has_pending() {
-            if result == FlushResult::SavedBonds
-                && self.confirmed.get().as_slice() == manager.boot_bonds()
-            {
-                self.awaiting_save.set(false);
-            } else {
-                self.failed.set(true);
-            }
+        if !self.has_pending() {
+            return FlushResult::Idle;
+        }
+        self.flush_pending(manager, clock, deadline)
+    }
+
+    // The confirmed record is the complete one-peer snapshot. Materialize
+    // the general-purpose queue only during a save, outside the SMP stack.
+    #[inline(never)]
+    fn flush_pending<B: FlashRegion, C: FlashRegion, T: InstantUs>(
+        &self,
+        manager: &mut BondManager<B, C>,
+        clock: &T,
+        deadline: Option<u32>,
+    ) -> FlushResult {
+        let queue = BondQueue::new();
+        let record = self.confirmed.get().unwrap();
+        *queue.pending_bonds.borrow_mut() = Some(Vec::from_slice(&[record]).unwrap());
+        queue.bond_retries.set(self.retries.get());
+        let result = manager.flush(&queue, clock, deadline);
+        self.retries.set(queue.bond_retries.get());
+        self.awaiting_save.set(queue.has_pending());
+        if !self.has_pending()
+            && (result != FlushResult::SavedBonds || manager.boot_bonds() != [record])
+        {
+            self.failed.set(true);
         }
         result
     }
@@ -74,7 +91,6 @@ impl SingleBond {
         }
         self.confirmed.set(Some(from_bond(bond)));
         self.awaiting_save.set(true);
-        self.queue.queue_bonds(core::slice::from_ref(bond));
         true
     }
 
@@ -92,7 +108,7 @@ impl SingleBond {
     /// Host record could mean a dropped completion event. Never save it.
     /// A failed restoration or a lost completion closes this boot to enrollment.
     pub fn reconcile(&self, matches: bool, restore: impl FnOnce(BondInformation) -> bool) -> bool {
-        if self.failed.get() || self.awaiting_save.get() || self.queue.has_pending() {
+        if self.failed.get() || self.awaiting_save.get() {
             return false;
         }
         if !matches && !self.confirmed.get().is_some_and(|b| restore(to_bond(&b))) {
@@ -107,8 +123,18 @@ impl SingleBond {
     pub fn verified(&self, host: &[BondInformation], saved: &[PersistedBond]) -> bool {
         !self.failed.get()
             && !self.awaiting_save.get()
-            && !self.queue.has_pending()
             && self.matches_host(host)
             && self.confirmed.get().as_slice() == saved
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn enrollment_requires_a_known_encrypted_security_level() {
+    let mut b = PersistedBond::empty();
+    b.is_bonded = true;
+    for level in 0..=u8::MAX {
+        b.security_level = level;
+        assert_eq!(SingleBond::new(&[b]).is_some(), matches!(level, 1 | 2));
     }
 }

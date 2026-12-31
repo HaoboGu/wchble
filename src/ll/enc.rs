@@ -899,7 +899,7 @@ mod tests {
             len,
             if cfg!(feature = "ch573-legacy-ll") {
                 31
-            } else if cfg!(feature = "ch573-dle") {
+            } else if cfg!(feature = "ll-packet-128") {
                 128
             } else if cfg!(feature = "ch592") {
                 255

@@ -8,7 +8,7 @@ pub struct Pages(Flash<'static>);
 pub type Store = BondManager<Pages>;
 
 const PAGE: u32 = DATA_ERASE_SIZE as u32;
-const BASE: u32 = 0x7c00;
+use crate::BOND_BASE as BASE;
 const END: u32 = BASE + 2 * PAGE;
 const _: () = assert!(END <= DATA_FLASH_SIZE);
 

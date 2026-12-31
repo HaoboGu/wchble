@@ -3,12 +3,17 @@
 #![no_main]
 
 extern crate p256_min as _;
+#[path = "../../ch592-common/board.rs"]
+mod board;
+#[path = "../../ch592-common/store.rs"]
 mod store;
+use board::{poll_task, seed_entropy, Clock, Extras, Idle};
+const BOND_BASE: u32 = 0x7c00;
 
 use ch5xx_hal as hal;
 use ch5xx_hal::rcc;
-use core::task::{Context, Poll};
-use core::{cell::Cell, future::Future, pin::Pin};
+use core::task::Poll;
+use core::{cell::Cell, future::Future};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::{Duration, Timer};
 use portable_atomic::{AtomicU32, Ordering};
@@ -17,11 +22,8 @@ use static_cell::StaticCell;
 use trouble_host::att::{AttClient, AttReq};
 use trouble_host::prelude::*;
 use wchble::crypto::AesEngine;
-use wchble::hci::link::LinkExtras;
-use wchble::hci::{
-    peripheral, pump_and_poll, BleResources, ConnectionInfo, IdleHook, PeripheralConfig,
-    PeripheralEvent, PeripheralOutcome, SoftController, SoftRunner,
-};
+
+use wchble::hci::{peripheral, BleResources, PeripheralConfig, PeripheralOutcome, SoftController};
 use wchble::ll::ctrl::{
     feature_bits, FEATURE_LE_2M_PHY, FEATURE_LE_CSA2, FEATURE_LE_DATA_LENGTH_EXTENSION,
     FEATURE_LE_ENCRYPTION,
@@ -31,7 +33,6 @@ use wchble::rf::txrx::{DmaBuf, RX_DMA_MIN};
 use wchble::rf::{new_radio_with_dma, Radio};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use wchble_trouble::bond_manager::{to_bond, BondIdleHook, SingleBond};
-use wchble_trouble::{rng, time_driver};
 
 #[cfg(all(feature = "long-run", feature = "short-run"))]
 compile_error!("select one duration");
@@ -76,143 +77,6 @@ fn park(stage: u32) -> ! {
     put(0, stage);
     loop {
         core::hint::spin_loop();
-    }
-}
-
-struct Extras;
-impl LinkExtras for Extras {
-    type Aes = Ch592Aes;
-    fn local_features(&self) -> [u8; 8] {
-        FEATURES
-    }
-    fn sec_inc(&mut self, slot: usize) {
-        match slot {
-            4 => inc(12),
-            5 => inc(13),
-            8 => inc(14),
-            9 => inc(15),
-            10 => inc(16),
-            11 => inc(17),
-            12 => inc(18),
-            _ => {}
-        }
-    }
-    fn stat_inc(&mut self, slot: usize) {
-        match slot {
-            16 => inc(19),
-            19 => inc(20),
-            20 => inc(21),
-            29 => inc(22),
-            31 => inc(23),
-            63 => inc(24),
-            _ => {}
-        }
-    }
-    fn resolve_peer(&mut self, soft: &mut SoftRunner, info: &mut ConnectionInfo) {
-        if info.peer_address_type != 0 && wchble::ll::privacy::is_resolvable(info.peer_address) {
-            info.peer_rpa = Some(info.peer_address);
-            info.peer_identity = soft
-                .resolve_pending_peer()
-                .or_else(|| soft.resolve_peer(info.peer_address, true));
-            if info.peer_identity.is_some() {
-                inc(25);
-            }
-        }
-    }
-}
-
-struct Clock {
-    ticks: Cell<ExtendingTicks>,
-    rate: TickRate,
-}
-impl InstantUs for Clock {
-    fn now_us(&self) -> u32 {
-        // Extend the low word of the CH592 SysTick counter. This polling executor has one clock
-        // owner and samples continuously, including all deadline waits.
-        let mut ticks = self.ticks.get();
-        let elapsed = ticks.sample(hal::pac::SYSTICK.cntl().read().cntl());
-        self.ticks.set(ticks);
-        self.rate.micros(elapsed)
-    }
-    fn delay_us(&self, us: u32) {
-        let start = self.now_us();
-        while self.now_us().wrapping_sub(start) < us {
-            core::hint::spin_loop();
-        }
-    }
-}
-
-/// Seed the controller DRBG from ADC temperature noise and give the Host a
-/// second stream drawn from it. Refuses a stuck converter.
-#[inline(never)]
-fn seed_entropy(adc_peri: hal::Peri<'_, hal::peripherals::ADC>, soft: &mut SoftRunner) -> bool {
-    use wchble::rand::EntropyPool;
-    let mut pool = EntropyPool::new();
-    let mut adc = hal::adc::Adc::new(adc_peri, hal::adc::Config::default());
-    let mut temperature = adc.enable_temperature();
-    let mut values = [0u32; 32];
-    let mut distinct = 0usize;
-    let mut count = 0u32;
-    let mut min = u32::MAX;
-    let mut max = 0u32;
-    for _ in 0..128 {
-        if let Ok(value) = adc.blocking_read(&mut temperature) {
-            let value = u32::from(value);
-            pool.add_sample(value);
-            pool.add_sample(hal::pac::SYSTICK.cntl().read().cntl());
-            count += 1;
-            min = min.min(value);
-            max = max.max(value);
-            if !values[..distinct].contains(&value) && distinct < values.len() {
-                values[distinct] = value;
-                distinct += 1;
-            }
-        }
-    }
-    let entropy_ok = count >= 64 && max.wrapping_sub(min) >= 2 && distinct >= 4;
-    if !entropy_ok {
-        return false;
-    }
-    let seed = pool.seed();
-    let _ = soft.set_entropy_seed(&seed);
-    // Advance the controller stream, then seed the Host from fresh output.
-    let mut host_seed = [0u8; 32];
-    soft.fill_random(&mut host_seed);
-    rng::seed(&host_seed);
-    soft.entropy_seeded() && rng::seeded()
-}
-
-// Keep the GATT and HCI polling frames disjoint on the pairing path.
-#[inline(never)]
-fn poll_task(f: Pin<&mut impl Future>, cx: &mut Context<'_>) {
-    if f.poll(cx).is_ready() {
-        park(16);
-    }
-}
-
-struct Idle<'a, F> {
-    app: Pin<&'a mut F>,
-    clock: &'a Clock,
-}
-impl<F: Future> IdleHook for Idle<'_, F> {
-    fn on_idle(&mut self, soft: &mut SoftRunner, until: u32, _deadline: Option<u32>) {
-        time_driver::advance(self.clock.now_us());
-        pump_and_poll(soft, self.app.as_mut(), self.clock, until, 2000, 4);
-        if let Some(err) = soft.last_command_failure() {
-            put(26, err);
-        }
-    }
-    fn on_event(&mut self, event: PeripheralEvent) {
-        match event {
-            PeripheralEvent::AdvTxOk => inc(27),
-            PeripheralEvent::ScanReqAllowed => inc(40),
-            PeripheralEvent::ScanRspSent(_) => inc(41),
-            PeripheralEvent::ScanRspLate => inc(42),
-            PeripheralEvent::ScanRspErr => inc(43),
-            PeripheralEvent::ConnectIndSeen => inc(28),
-            PeripheralEvent::ConnectAdmitted { .. } => inc(29),
-            _ => {}
-        }
     }
 }
 
