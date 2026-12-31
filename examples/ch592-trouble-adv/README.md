@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-25T13:59:59+08:00"
-updated_at: "2026-12-31T21:07:52+08:00"
+updated_at: "2026-12-31T21:32:48+08:00"
 ---
 
 # ch592-trouble-adv
@@ -173,16 +173,94 @@ hold, also require a local Host reason of `0x16` (low byte of
 `GATTSTATS[7]`), one termination ACK (`LINKSTATS[28]`) and zero supervision
 timeouts (`LINKSTATS[29]`).
 
+## Hardware fault checks
+
+Build with `--release --locked --features scan-rsp,dle,stop-sweep` and
+repeat with `,phy-peer` appended. Start the sniffer before reset. Run
+`python3 tools/load.py "$ADDRESS"` once per boot with Bleak and BlueZ
+`AcquireNotify`. The client numbers each 244-byte write, waits for its
+notification and reads back all bytes for 90 s. To resume after a loss,
+use `--previous N` with the last written number and shorten `--seconds`
+to leave time for the deadline close. Check the initial value against N.
+A client disconnect alone gives no evidence of a hardware fault.
+
+`radio-audit` records the existing register polls. `stop-sweep` adds
+8,192 RX windows per PHY (2M then 1M) on channels 37–39 before the
+120 s GATT budget. It varies the requested delay from 0 to 319 µs around
+a 256 µs RX window and calls the normal bounded stop. Allow for this
+startup time before taking the single parked snapshot. The test does
+not mask a completion, override a radio result or shorten a deadline.
+
+| Symbol | Words | Meaning |
+| --- | --- | --- |
+| `P5STATS` | 45–47 | Completed sweep stops, pre-stop CMD busy samples, maximum stop call time in µs |
+| `P5STATS` | 48–51 | First unconfirmed data response event, channel, post-response latency in µs, admission number |
+| `CH592_RADIO_AUDIT` | 0–1 | Completion bit still set after RX clear, data / advertising |
+| | 2–3 | TX completion deadline expired, data / advertising |
+| | 4–7 | First data expiry IRQSTAT, µs from RX end, access address and packed bytes (LL header, length, channel, PHY from low to high) |
+| | 8 | All confirmed LinkRadio stops, including the sweep |
+| | 9–11 | Failed stop CMD sample, poll elapsed µs and channel |
+
+To verify **lost TX completion with peer receipt**, require a data expiry
+(word 2), IRQSTAT bit 0 clear at expiry, zero stale data completions
+(word 0) and a matching `LINKSTATS[62]` count. Match the first expiry to
+one CRC-valid data response by access address, event, channel, header,
+length and PHY. In a continuous capture require the preceding Central
+NESN to equal the response SN and the next CRC-valid Central NESN to
+advance before any retransmission. Exclude ambiguous matches, gaps,
+late starts and scan responses.
+
+For a **physical stop timeout**, require the parked radio fault marker
+(`P5STATS[0] = 5`), pending CMD bits (`word 9 & 3 != 0`) and at least
+100 µs in word 10. Keep the radio and DMA buffers in place. Reset before
+the next attempt and require fresh discovery, write, notification and
+read-back on the same image. A busy sample before shutdown or a
+supervision timeout does not meet this condition.
+
+### Board observations
+
+Two Linux BlueZ runs on 2026-12-31 reached stage 3. Each sweep completed
+16,384 stops with CMD busy before every call. The totals below include
+the sweep, advertising and connection stops. Peak stop time covers only
+the sweep and includes the polling and instrumentation overhead.
+
+| Last PHY | ELF SHA-256 prefix | Confirmed stops | Peak stop (µs) | Completed data responses | Retransmissions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2M requested | `485210db3f63` | 21,272 | 13 | 2,310 | 425 |
+| 1M, `phy-peer` | `1333078361be` | 21,392 | 14 | 2,511 | 105 |
+
+- On the 2M build the first client saw a read error at write 4. The Host
+  recorded a supervision timeout (`0x08`). After re-advertising the next
+  client read back write 4 and verified 174 further exchanges through
+  write 178 without reset. The board counted 180 reads, 178 writes and
+  178 queued notifications across both links. The last close was local
+  `0x16`. The sniffer saw termination and ACK at events 2083 and 2084.
+- With peer-selected 1M the client completed 299 exchanges on one link.
+  The board counted 300 reads, 299 writes and 299 notifications. The
+  sniffer saw termination and ACK at events 2377 and 2378. The Host
+  reported `0x16` with no supervision timeout.
+- Captures on both PHYs contained CRC-valid 251-byte LL writes and
+  notifications and 249-byte LL read responses. Both runs had zero
+  stale flags, expired TX waits, unconfirmed responses, late TX and
+  stop timeouts. Neither target hardware fault reproduced. The cause
+  of the interrupted 2M exchange is unknown.
+
+Both releases used `_ebss = 0x20003a80`, a gap of 11,648 B above the
+11,264 B linker floor, a painted peak of 9,072 B and 2,576 B unused.
+Separate `-Zemit-stack-sizes` builds gave 9,552 B on the sampled dispatch
+path. Disassembly gave 9,568 B including the copy helper. The two radio
+sections were 2,528 and 1,312 B, with `respond` in SRAM.
+
 ## Peripheral measurements
 
-CH592 board and Linux BlueZ, unencrypted.
+CH592 board and Linux BlueZ unless specified, unencrypted.
 
 ### Active scan response and reconnect checks
 
 The 2026-12-31 `scan-rsp,phy-peer` checks used a single release binary
 (SHA-256 `688d7a57c602bf6e66374f39afdfd8db2046aedaf097db614db9f6b014a53534`).
-Each 120 s run began with a reset and ended at stage 3. Both clients used
-one Linux controller, so this covers one peer type.
+Each 120 s run began with a reset and ended at stage 3. Both clients in
+this section shared one Linux controller. The macOS runs follow separately.
 
 - Bleak completed an initial connection and 10/10 reconnects without a
   reset. It checked the service and characteristic, previous value, write,
@@ -194,7 +272,7 @@ one Linux controller, so this covers one peer type.
   requests. The sniffer saw 35 CRC-valid addressed requests and 34
   immediately adjacent, CRC-valid responses on the same channel. Each
   carried the vendor service UUID. The gaps were 149 µs (10) and 150 µs
-  (24), with 14, 12 and 8 pairs on channels 37, 38 and 39 respectively.
+  (24), with 14, 8 and 12 pairs on channels 37, 38 and 39 respectively.
 - The initial direct ATT check used a two-second socket gap. The board
   counted two CONNECT_IND indications, one admission and one Host accept.
   All three discoveries and value exchanges ran on that one link. It
@@ -221,6 +299,49 @@ one Linux controller, so this covers one peer type.
   2400. Both packets passed CRC. The parked snapshot showed local
   `0x16` in both Host and link counters, one termination ACK, no
   supervision timeout and zero late TX, TX errors or bridge failures.
+
+### CoreBluetooth on the same release
+
+The macOS runs used the exact `scan-rsp,phy-peer` binary above (ELF
+`e5c502fe1171`), separate from the DLE radio audit. Build the existing
+[CoreBluetooth client](../ch585-trouble-gatt/tools/central.swift) as an
+app with `NSBluetoothAlwaysUsageDescription`, grant Bluetooth access and
+launch with `--name ch592-host --cycles 3 --timeout 45`. The standalone
+command first reported unauthorized before scanning. The app subsequently
+reported authorized and powered on. It matches the local name, locks the
+peripheral identifier for its cycles, requests service and characteristic
+discovery, checks properties and waits for both a Write Response and a
+notification for each subscribed write. No read is pending while subscribed.
+Check the initial values separately in the client log.
+
+- The first app run connected once, read four times and wrote four times.
+  The board queued a notification but the client received none before
+  the supervision timeout.
+- In a fresh 120 s run, the first connection again timed out waiting for
+  the notification for write 101. Restarting the client **without a board
+  reset** found the same peripheral. It completed three consecutive cycles,
+  each with five reads, 13 acknowledged writes and ten received notifications
+  (101 through 110). The initial reads were 101, 110 and 110. The board
+  counted four accepts, 19 reads, 43 writes, 31 queued notifications, zero
+  GATT errors and disconnect reasons `0x08`, `0x13`, `0x13`, `0x13`.
+  The last link used LE 2M. The sniffer missed a valid CONNECT_IND, so
+  the delivery and retention evidence here comes from the two endpoints.
+- A further boot had eight supervision timeouts on ten Host accepts.
+  With the sniffer fixed to channel 37, another boot had nine on nine.
+  With the sniffer fixed to channel 38 the board counted eight accepts
+  and six timeouts. After five failed attempts the client completed
+  three cycles and received all 30 notifications. Its initial reads were
+  1, 110 and 110. The board recorded only two termination ACKs for the
+  entire run, so three successful client disconnects cannot establish
+  three clean link terminations.
+- The channel 39 repeat had six accepts, five timeouts and 20 received
+  notifications. The sniffer channel settings refer to advertising only.
+  None of the six captures followed a CRC-valid CONNECT_IND for the
+  target into GATT. The repeated losses remain unexplained. Keep the
+  cross-peer gate open pending air confirmation and a reliable repeat.
+
+All six snapshots reached stage 3 with the same 8,832 B painted peak
+and 3,492 B remaining as the Linux runs.
 
 ### V4C startup regression
 
@@ -360,7 +481,7 @@ identifies each measured ELF by its SHA-256 prefix.
 The 360 s image used `-Zemit-stack-sizes` with a rebuilt core. Its
 `.highcode` and `.highcode_mem` were 2,452 and 1,240 bytes. The V4C
 regression and active scan response images used 2,420 and 1,312 bytes.
-The remaining release images used the prebuilt core and 2,452 and 1,312 bytes. The
+The remaining release images in the table used the prebuilt core and 2,452 and 1,312 bytes. The
 ELF places `transmit`, `respond`, `queue_next_host_fragment`, `memcpy`
 and `memset` in RAM.
 
