@@ -44,6 +44,10 @@ pub const BB_BASE: usize = 0x4000_C100;
 pub const LLE_BASE: usize = 0x4000_C200;
 /// AES engine base (BB + 0x200).
 pub const AES_BASE: usize = 0x4000_C300;
+
+/// Shared with the radio. Initialize RF first and reload after RF use.
+#[cfg(feature = "controller")]
+pub type Ch592Aes = super::radio_aes::RadioAes<AES_BASE>;
 /// RF frontend / analog base (BB + 0xF00).
 pub const RFEND_BASE: usize = 0x4000_D000;
 
@@ -585,6 +589,7 @@ impl Ch592Radio {
         let ptr = frame.as_ptr() as u32;
         unsafe {
             // Publish the completed PDU before changing the DMA source.
+            #[cfg(any(not(test), target_arch = "riscv32"))]
             core::arch::asm!("fence w, o", options(nostack));
             regs::write(LLE_BASE, lle5::TXBUFPTR, ptr);
             if regs::read(LLE_BASE, lle5::TXBUFPTR) as u16 != ptr as u16 {
@@ -798,8 +803,8 @@ ch58x_common! {
     }
 
     fn finish_rx<T: InstantUs>(&mut self, clock: &T, for_response: bool) -> bool {
-        // Only peripheral data exchanges request the live RX-to-TX turnaround.
-        (for_response && self.channel < 37) || self.stop(clock)
+        // Keep the LLE running for peripheral data and SCAN_RSP turnaround.
+        for_response || self.stop(clock)
     }
 
     #[cfg_attr(small_ram_highcode, link_section = ".highcode")]
@@ -810,10 +815,33 @@ ch58x_common! {
         frame: &[u8],
         start: u32,
     ) -> Result<Response> {
-        if self.channel >= 37 {
-            return Err(Error::Unsupported);
-        }
         // SAFETY: the caller keeps the DMA buffers and radio live until stop.
         unsafe { self.respond_link(clock, frame, start) }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "riscv32"), feature = "controller"))]
+#[test]
+fn advertising_channels_reach_live_response_deadline_check() {
+    extern crate std;
+    use crate::ll::link::tests::FakeClock;
+    use crate::rf::LinkRadio;
+    use std::boxed::Box;
+
+    let rx = Box::leak(Box::new(DmaBuf::<RX_DMA_MIN>::zeroed()));
+    let mut radio = Ch592Radio::from_scratch(&mut rx.0);
+    let frame = DmaBuf([0x44, 6, 1, 2, 3, 4, 5, 0xc0]);
+    // An expired deadline reaches the real response path but returns
+    // before the first register access. An unexpected stop panics on host.
+    let clock = FakeClock::new(1_151);
+    for channel in 37..=39 {
+        radio.channel = channel;
+        assert!(radio.finish_rx(&clock, true));
+        assert_eq!(radio.response_lead_us(), 0);
+        // SAFETY: no DMA was started and the deadline has already passed.
+        assert_eq!(
+            unsafe { radio.respond(&clock, &frame.0, 1_000) },
+            Err(Error::Late)
+        );
     }
 }

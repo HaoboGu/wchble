@@ -68,7 +68,9 @@ pub(crate) struct Window {
 pub(crate) struct FakeRadio {
     clock: FakeClock,
     windows: VecDeque<Window>,
-    sent: Vec<Vec<u8>>,
+    pub(crate) sent: Vec<Vec<u8>>,
+    /// Channel, requested start, RX end and number of stops at response entry.
+    pub(crate) response: Option<(u8, u32, u32, u32)>,
     /// Next transmit returns `Error::Late` without going on air.
     late: bool,
     /// Next transmit returns this error, with the engine stopped, once.
@@ -106,6 +108,7 @@ impl FakeRadio {
             clock: clock.clone(),
             windows: VecDeque::new(),
             sent: Vec::new(),
+            response: None,
             late: false,
             tx_error: None,
             response_unconfirmed: None,
@@ -263,6 +266,9 @@ impl LinkRadio for FakeRadio {
         frame: &[u8],
         start: u32,
     ) -> crate::Result<Response> {
+        self.response = self
+            .last_end
+            .map(|end| (self.channel, start, end, self.stops.get()));
         if let Some(on_air) = self.response_unconfirmed.take() {
             if on_air {
                 self.sent.push(frame.to_vec());
@@ -1221,6 +1227,33 @@ fn close_session_hands_the_radio_back_at_1m() {
         h.radio.phys.last(),
         Some(&(PhyMode::Rate1m, PhyMode::Rate1m))
     );
+}
+
+#[test]
+fn advertising_request_can_keep_a_primed_receiver_until_scan_response() {
+    let mut h = Harness::new();
+    h.radio.primed = true;
+    let mut scan_req = std::vec![0; 14];
+    scan_req[0] = 3;
+    scan_req[1] = 12;
+    h.radio.push(FakeRadio::frame(scan_req));
+    let stops = h.host.stops.get();
+    // SAFETY: RX storage stays live through the explicit stop below.
+    let result = unsafe {
+        receive_advertising(
+            &mut h.radio,
+            &h.clock,
+            &mut h.host,
+            &mut h.rx,
+            CONNECT_END + 10_000,
+            FINISH,
+            64,
+            &mut [0; 2],
+        )
+    };
+    assert!(matches!(result, RxResult::Packet(p) if p.crc_ok && p.len == 14));
+    assert_eq!(h.host.stops.get(), stops);
+    assert!(h.radio.stop(&h.clock));
 }
 
 #[test]
