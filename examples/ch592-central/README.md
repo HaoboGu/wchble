@@ -1,11 +1,11 @@
 ---
 created_at: "2026-12-31T17:58:41+08:00"
-updated_at: "2026-12-31T18:22:05+08:00"
+updated_at: "2026-12-31T21:13:15+08:00"
 ---
 
-# CH592 single-link Central
+# CH592 Central
 
-A Trouble GATT client passively scans for a [CH582M GATT peripheral](../ch582-trouble-gatt/README.md),
+By default a Trouble GATT client passively scans for a [CH582M GATT peripheral](../ch582-trouble-gatt/README.md),
 then passes a single target through Trouble. The controller initiates
 by peer address. This does not exercise controller filter accept list
 initiation. The client discovers the service
@@ -102,7 +102,7 @@ a reliability gap.
 
 ## CH592 stack audit
 
-The release and audit builds had `_ebss = 0x20003a2c` and a gap of
+The earlier single-link release and audit builds had `_ebss = 0x20003a2c` and a gap of
 11,732 B to `0x20006800`. The linker requires 6,144 B. With
 `-Zemit-stack-sizes`, the longest observed direct path from a task
 poll was 3,056 B in the controller. Disassembled prologues gave the
@@ -114,24 +114,137 @@ leaving 8,680 B. Earlier startup frames precede the paint.
 
 ## Concurrent 1P+1C
 
-The tested port is **SRAM-limited**. The result applies to the
-current allocation strategy. A different initialization and packet
-pool design could change the outcome.
+The opt-in `cp` image fits the **26 KiB static budget** with the existing
+6 KiB link assertion. It has no board result or measured watermark.
+The [RF task](src/cp.rs) accepts one inbound Peripheral connection first.
+The Central then scans in scheduled gaps, connects to the CH582M peer
+and waits for a matching inbound GATT write event before running one
+counter exchange.
+Both links use LE 1M without security. The test covers one connection
+order and a three-attribute server. It omits the CH585 UART service,
+second inbound acceptor, notification fan-out and trace ring.
 
-For a sizing-only build, copy `ch585-trouble-gatt`, select the CH592
-HAL and backend types, use this example's queue depths of one and
-RAM copy sections, and build `--release --features cp` with size
-optimization and LTO. Keep the four 128-byte Trouble buffers and
-queued writes. Select `ch592,controller,dual-link,small-ram-highcode,ll-packet-128`
-on wchble. For linking only, substitute `respond` and a clock sample
-for the CH585-specific `initiate_tx`. This substitution does not
-implement CH592 initiation timing. Do not flash the sizing build.
+[Advertising](src/advertise.rs) draws one 0–10 ms advDelay per event.
+All enabled primary channels share the next deadline, measured from
+the event start. The host tests exercise this path across timer wrap,
+including both delay limits, failed stops and a successful connection
+after advertising faults.
 
-The isolated ELF placed `_ebss` at `0x20004744` (18,244 B static),
-leaving 8,380 B. The 15,296 B `main` frame alone exceeded that by
-6,916 B. Both stack-size metadata and the split stack decrement in
-the disassembly confirmed the frame. A link assertion requiring that
-frame failed. The estimated direct path through `cp_loop` (6,896 B
-frame) reached 28,048 B including `main` with emitted metadata and
-28,064 B from disassembly. Concurrent operation remains
-disabled and has no board or watermark result.
+### Memory layout
+
+The earlier sizing port of `ch585-trouble-gatt` substituted a clock sample
+for CH585 initiation timing. Its 18,244 B static footprint left 8,380 B.
+The 15,296 B `main` frame alone exceeded that gap by 6,916 B. With a
+6,896 B `cp_loop` frame the direct path reached 28,048 B from metadata
+and 28,064 B from disassembly. That image must never be flashed.
+
+The new build uses the [CH592 initiation path](src/initiate.rs) with an
+absolute scan deadline. One RF owner reuses the 804 B DMA allocation for
+advertising, scanning and both links. Before each initiating RX window it
+rebuilds CONNECT_IND in the shared TX buffer, since the last data event
+may have overwritten it. A failed stop parks the owner.
+
+- `SoftRunner` and the two-slot `LinkTable` initialize in place in static
+  cells. Their allocations including cell overhead are 4,416 and 3,176 B.
+  Separate non-inlined functions build the Host and each link.
+- Embassy holds the seven futures in static task pools. Control, RX, TX,
+  client, server and controller polls each return to the executor.
+  The main task initializes the system and then stays pending.
+- Trouble shares four 128 B packets (520 B with bookkeeping). Connection
+  event and L2CAP RX/TX queues each have depth one. Prepare/Execute Write
+  stays enabled with **128 B per connection** instead of 512 B, saving
+  768 B across two connections. The test value is four bytes. The one
+  shared HCI credit admits up to 124 payload bytes plus the ACL header.
+
+### Reproduce the host audit
+
+Use Rust 1.95.0, the [CI sibling revisions](../../FAMILIES.md#ch592-builds),
+Python 3.10+ and LLVM 23 tools on PATH. The metadata build also needs
+`rust-src`. Run the library test from the repository root, then build in
+the example directory so Cargo reads the target and depth settings.
+
+```sh
+cargo test --locked --lib --features ch592,controller,dual-link,small-ram-highcode,ll-packet-128
+cd examples/ch592-central
+elf=riscv32imac-unknown-none-elf/release/ch592-central
+cargo build --locked --release --no-default-features --features cp
+python3 tools/stack.py "target/$elf" --release-only
+RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zemit-stack-sizes" cargo build --locked --release \
+  --no-default-features --features cp --target-dir target/audit
+python3 tools/stack.py "target/audit/$elf"
+```
+
+Both builds use size optimization and LTO. The audit build rebuilds
+`core` and has 72 B less RAM-resident memory code. The linker places
+the initial SP at `0x20006800`. All sizes below are bytes.
+
+| ELF | `_ebss` | Static including RAM code | Gap | Main path | Longest task path | TMR0 | Sum |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Release, disassembly | `0x20004f90` | 20,368 | 6,256 | 128 | 2,736 | 132 | 2,996 |
+| Audit, metadata and disassembly | `0x20004f48` | 20,296 | 6,328 | 112 | 2,736 | 116 | 2,964 |
+
+The audit prologues subtract `0x10` for `main`, `0x270` for the main task
+poll and `0x3f0` for the controller poll replacing `cp_loop`. The two
+initializers use `0x570` (`init_soft`) and `0x4f0` (`init_stack`) in
+separate calls. The longest initialization path is 2,512 B. The
+controller's 1,008 B frame plus dispatch, reset, address selection,
+random generation and copy helpers reaches 2,736 B.
+
+[The audit script](tools/stack.py) follows symbolized calls and tail jumps.
+It adds the largest of the seven poll paths to the longest direct path
+from main and one timer interrupt, including its 4 B assembly stub.
+This conservatively includes some mutually exclusive failure paths.
+The sum is an estimate. Other indirect calls, hardware context saves,
+nested interrupts and pre-main startup are outside the model.
+The release has 3,260 B beyond this estimate and only 112 B beyond the
+[linker floor](ram-mem.x). A temporary 6,400 B assertion rejected the
+release. Repeat both checks after any toolchain or profile change.
+
+### Deferred board check
+
+1. Once the boards are available, save the existing firmware and use an
+   isolated CH592, a plain CH582M GATT peer built as above, and a separate
+   Central such as Linux BlueZ. Use the audited revision's ordinary
+   `cp` release. Record the ELF hash, symbols and initial peer value zero.
+2. Reset the CH592, connect to `wch592p` and discover service `FFF0`
+   and characteristic `FFF1`. Keep that link up. Start the CH582M
+   advertiser and repeatedly write a four-byte counter with response
+   to `FFF1` until the CH592 closes. Capture both links to confirm
+   overlap and check ADV_IND to CONNECT_IND timing near 150 µs.
+   While the outbound connection is live, require a successful
+   write-with-response result from the client on that same inbound
+   connection or a captured `ATT_WRITE_REQ` for the four-byte value
+   followed by its `ATT_WRITE_RSP`. Align timestamps with the outbound
+   connection and termination. Reject runs without this evidence.
+3. Allow the 60 s budget to elapse before reading results. Require
+   `STAGE = 3`, `CENTRAL_STATS[0] = 9`, `CENTRAL_STATS[9] = 0` and
+   `CP_WRITES > 0`. Check all of the following on the same run.
+
+   - `CP_WRITES` counts phase-4 `GattEvent::Write` events for the inbound
+     `FFF1` value handle that decode as `u32` and pass through the Host
+     reply path. Trouble groups Write Request, Write Command and pending
+     Execute Write here. The count alone cannot establish the ATT opcode,
+     peer receipt of a response or a monotonically increasing value.
+   - For the outbound cycle, require `CENTRAL_STATS[3..=8]` equal to
+     1, 1, 2, 1, 1, 1 and slots 10–11 equal to 0, 1. Require one
+     confirmed initiation (15), zeros in 16, 18 and 24, and Host close
+     reason `0x16` in 21. The server checks its own local close reason.
+   - Read `CP_ADV_STATS` as three 32-bit words. Require zero in slot 0
+     (late ADV_IND or SCAN_RSP), 1 (other TX errors) and 2 (SCAN_RSP
+     submitted without completion evidence). Any nonzero count blocks
+     success with failure 60 even after both links close normally.
+   - Require `LINKSTATS[28] = 2` for termination ACKs and zeros in
+     19–21 (late TX, TX error, RX arm error) and 29–30 (supervision,
+     establishment failure). This 40-word array excludes LL slot 62.
+     Inspect both traces for missed events and both local terminations.
+
+   Failure 30 indicates a failed stop, 51 early inbound close, 52 reset
+   with a live link, 53 initiation timeout, 54 or 57 overrun, 55–56 link
+   exit and 58–59 scheduler failure.
+4. Read the [stack paint](../ch592-common/startup.rs) from `_ebss`
+   upwards. The untouched prefix of `0x5aa55aa5` words is the remaining
+   margin. Subtract that margin from the gap for the observed peak.
+   Require intact paint at the bottom and a peak below 6,144 B.
+   Painting starts in the main task before HAL initialization, so
+   earlier startup is excluded. Repeat paired resets and record the
+   highest peak, then restore and verify the original firmware.
