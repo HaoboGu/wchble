@@ -60,7 +60,7 @@ enum Stat {
     Rejected,
 }
 
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 static HID_STATS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 fn inc(i: Stat) {
     HID_STATS[i as usize].fetch_add(1, Ordering::Relaxed);
@@ -101,9 +101,11 @@ fn populate(table: &mut Table) -> Keyboard {
 
     use CharacteristicProp::{Notify, Read, Write, WriteWithoutResponse};
     let mut hid = table.add_service(Service::new(0x1812u16));
-    hid.add_characteristic_ro(0x2a4au16, &INFO);
+    hid.add_characteristic_ro(0x2a4au16, &INFO)
+        .read_permission(ACCESS);
     let map = hid
         .add_characteristic_ro(0x2a4bu16, &REPORT_MAP)
+        .read_permission(ACCESS)
         .build()
         .handle;
     let control = hid
@@ -188,7 +190,7 @@ impl Keyboard {
         &self,
         server: &Server,
         gatt: &GattConnection<'_, '_, DefaultPacketPool>,
-        press: &mut bool,
+        pending_release: &mut bool,
     ) {
         if self.control.get(server).unwrap() == 0 {
             inc(Stat::SuspendedTicks);
@@ -202,31 +204,30 @@ impl Keyboard {
         });
         let input = if boot { &self.boot_input } else { &self.input };
         if !input.should_notify(gatt) {
-            *press = true;
             return;
         }
         let mut report = [0; 8];
-        if cfg!(feature = "demo-key") && *press {
+        if cfg!(feature = "demo-key") && !*pending_release {
             report[2] = 4;
         }
-        if input.notify(gatt, &report, true).await.is_ok() {
+        if input.notify(gatt, &report, false).await.is_ok() {
             inc(if boot {
                 Stat::BootNotify
             } else {
                 Stat::ReportNotify
             });
-            *press = !*press;
+            // One physical keyboard. Commit both readable values together only
+            // after the selected input accepted the notification. A pending
+            // release survives mode, subscription and suspend changes.
+            self.input.set(server, &report).unwrap();
+            self.boot_input.set(server, &report).unwrap();
+            *pending_release = report[2] != 0;
         } else {
             inc(Stat::Errors);
         }
     }
 
-    pub async fn handle(
-        &self,
-        server: &Server,
-        event: GattEvent<'_, '_, DefaultPacketPool>,
-        press: &mut bool,
-    ) {
+    pub async fn handle(&self, server: &Server, event: GattEvent<'_, '_, DefaultPacketPool>) {
         let command = matches!(event.payload().incoming(), AttClient::Command(_));
         let mut change = None;
         let mut reject = None;
@@ -289,7 +290,6 @@ impl Keyboard {
         if let Some((h, v)) = change {
             if h == self.mode.handle {
                 inc(Stat::ModeWrite);
-                *press = true;
             } else if h == self.control.handle {
                 inc(Stat::ControlWrite);
             } else {

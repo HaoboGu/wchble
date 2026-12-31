@@ -109,9 +109,13 @@ jobs:
             args+=(--features "$FEATURES")
           fi
           cargo test --locked --manifest-path "tests/$FIXTURE/Cargo.toml" "${args[@]}"
+      - name: Check BlueZ notification parsing
+        if: matrix.fixture == 'hid-host'
+        working-directory: wchble/examples/ch592-hid-keyboard/tools
+        run: python3 -m unittest test_verify
 
   firmware:
-    name: Firmware (${{ matrix.example }}${{ matrix.features && format(' / {0}', matrix.features) || '' }})
+    name: Firmware (${{ matrix.example }}${{ matrix.no_default && ' / no-default-features' || '' }}${{ matrix.features && format(' / {0}', matrix.features) || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:

@@ -1,3 +1,8 @@
+---
+created_at: "2026-12-28T21:36:09+08:00"
+updated_at: "2026-12-31T17:27:19+08:00"
+---
+
 # WCH BLE / 2.4G MCU Support Matrix
 
 CH573 updated 2026-12-31. The original matrix landed in PR #71. Per-capability evidence is in [ble-capability-parity.md](ble-capability-parity.md); open work is in [BACKLOG.md](../BACKLOG.md); backend and example navigation is in [FAMILIES.md](../FAMILIES.md).
@@ -85,7 +90,7 @@ Findings:
 | Dual role / multi-link | `absent` | `absent` | `absent` (`SRAM-limited` for 1P+1C, #79) | Deferred (shares `ch583`) | 1P+1C `board-verified`; 1P+3C `host-tested`, `peer-limited` | Not enabled | `absent` | 1P+1C `board-verified`; 1P+3C `SRAM-limited` |
 | Extended / periodic advertising | `absent` | `N/A` | `board-verified` (#75) | Deferred (shares `ch583`) | `board-verified` | Unverified | `absent` | `board-verified` |
 | Extended scan / periodic sync | `absent` | `code` | `board-verified` (#75) | Deferred (shares `ch583`) | `board-verified` | `board-verified` (#70) | `absent` | `board-verified` |
-| HID / HOGP | `absent` | [Peripheral keyboard](../examples/ch573-hid-keyboard/README.md) `board-verified` (unencrypted BlueZ ATT), central HOGP `absent` | Peripheral HID `board-verified` (#78); central HOGP `SRAM-limited` (#79) | Deferred (shares `ch583`) | Peripheral HID `board-verified`; central HOGP partial | `absent` | `absent` | Peripheral HID `board-verified`; central HOGP `code` |
+| HID / HOGP | `absent` | [Peripheral keyboard](../examples/ch573-hid-keyboard/README.md) `board-verified` (unencrypted BlueZ ATT), central HOGP `absent` | Peripheral HID `board-verified` (#78); central HOGP `SRAM-limited` (#79) | Deferred (shares `ch583`) | Peripheral HID `board-verified`; central HOGP partial | [Peripheral keyboard](../examples/ch592-hid-keyboard/README.md) `board-verified` with Linux BlueZ direct ATT (encrypted and plain), Central HOGP unverified | `absent` | Peripheral HID `board-verified`; central HOGP `code` |
 | DTM | `absent` | [1M RX and TX](../examples/ch573-dtm/README.md) `board-verified` | `board-verified` (#75) | Deferred (shares `ch583`) | `board-verified` | Unverified | `absent` | `board-verified` |
 | Proprietary 2.4G | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` |
 | OTA / DFU | `out-of-scope` | `out-of-scope` | `out-of-scope` | `out-of-scope` | `code`; BLE DFU deferred | `out-of-scope` | `out-of-scope` | `out-of-scope` |

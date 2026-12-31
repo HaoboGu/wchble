@@ -198,7 +198,7 @@ async fn app(
             }
         }
         k.reset(server);
-        let mut press = true;
+        let mut pending_release = false;
         let mut deadline = Instant::now() + keyboard::PERIOD;
         #[cfg(feature = "secure")]
         let mut closing = false;
@@ -231,7 +231,7 @@ async fn app(
                 {
                     continue;
                 }
-                k.tick(server, &gatt, &mut press).await;
+                k.tick(server, &gatt, &mut pending_release).await;
                 continue;
             };
             match event {
@@ -260,7 +260,7 @@ async fn app(
                         drop(event.into_payload());
                         continue;
                     }
-                    k.handle(server, event, &mut press).await;
+                    k.handle(server, event).await;
                 }
                 GattConnectionEvent::RequestConnectionParams(req) => {
                     let _ = req.reject(host).await;

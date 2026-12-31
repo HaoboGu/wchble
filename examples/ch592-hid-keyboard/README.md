@@ -1,3 +1,8 @@
+---
+created_at: "2026-12-31T16:53:14+08:00"
+updated_at: "2026-12-31T17:35:12+08:00"
+---
+
 # CH592 HID keyboard
 
 This finite Trouble peripheral uses the shared `BleResources`,
@@ -38,10 +43,12 @@ cargo build --locked --release --no-default-features
 ## GATT behavior
 
 The 35 attributes cover GAP, GATT, Device Information with sample PnP ID,
-Battery with a fixed 100% value and HID. HID Information, the 63-byte
-Report Map and Report References are available during discovery. In the
-secure build, report values, CCCD writes, Protocol Mode and Control Point
-require encryption. Notifications also require a confirmed bond.
+Battery with a fixed 100% value and HID. Service discovery and the two
+Report Reference descriptors remain public. In the secure build, HID
+Information, the 63-byte Report Map (including Read Blob), report values,
+CCCD writes, Protocol Mode and Control Point require encryption.
+Notifications also require a confirmed bond. The plain build allows
+these accesses for debugging.
 
 | Function | Report | Boot |
 | --- | --- | --- |
@@ -57,6 +64,12 @@ discarded without a response. Each connection starts awake in Report
 mode with zeroed inputs and LEDs. Trouble retains bonded subscriptions
 in RAM across disconnect. After a board reset subscribe again. This
 example persists the bond only.
+
+With `demo-key`, a pending release survives protocol changes, a disabled
+CCCD and suspend until the selected input can notify again. A successful
+notification updates both readable input values. The native
+[HID fixture](../../tests/hid-host/src/lib.rs) checks these transitions
+with a mock clock and the CH592 GATT handlers.
 
 ## Linux BlueZ checks
 
@@ -84,11 +97,25 @@ it as bonded. Reset without clearing DataFlash and run
 python3 tools/verify.py "$KEYBOARD_ADDRESS" --secure --paced
 ```
 
-The client checks service discovery, references, complete map, both
-notification paths, LED write and read-back, suspend and resume. It leaves
-Boot mode and LEDs set before disconnect so the next cycle checks reset.
-For secure acceptance check the board's encryption, LTK and pairing
-counters too. A successful GATT read alone cannot prove bond reuse.
+Start each invocation after a board reset. Use at least three secure
+cycles to check both a single subscription and a pair across reconnects.
+Each secure link must start unencrypted. The verifier disables BlueZ
+security retries, checks four denied reads (including a map blob at
+offset 22), sends a Boot command and enables encryption. It then reads
+both CCCDs before registering either notification handler, verifies the
+full map and information, and checks that Report mode is still selected.
+
+With three or more secure cycles the first leaves only Report subscribed
+and verifies silence in Boot mode. The second must find Report alone
+enabled. Subsequent cycles must find both enabled. Plain links always
+start with both disabled. The dual-subscription checks include LED writes
+and read-back, silence from the suspend command through the mode read and
+a further 1.1 s, resume, and a final switch to Boot before disconnect.
+
+The verifier records the arrival time, handle and length of each input
+printed by `btgatt-client`, including output interleaved with command
+replies. BlueZ can omit notifications without a registered handler.
+Check board counters for submissions, encryption, LTK reuse and pairing.
 
 ## SRAM and stack
 
@@ -105,16 +132,22 @@ and direct call estimates (bytes).
 
 | Profile | `_ebss` | Gap | Emitted frames | Disassembly estimate |
 | --- | --- | ---: | ---: | ---: |
-| Plain | `0x20003054` | 14,252 | 6,848 | 6,672 |
+| Plain | `0x20003054` | 14,252 | 6,976 | 6,976 |
 | Secure | `0x20003b1c` | 11,492 | 10,528 | 10,544 |
 
-Use `-Zemit-stack-sizes` for the firmware target, inspect
-`llvm-readelf --stack-sizes --demangle` and follow calls with
-`llvm-objdump -d -C`. The secure path includes a 4,224 B runner frame,
-560 B RX poll and nested SMP and AES calls. The 6,320 B secure GATT
-initializer runs before the runner. The estimates can miss indirect
-calls or large stack adjustments. Verify radio response and memory
-copy code remain in SRAM.
+Use `-Zemit-stack-sizes` for the firmware target. Split the raw symbol
+aliases in each `llvm-readelf --stack-sizes` row **before** demangling.
+Follow calls in `llvm-objdump -d -C`, including register-sized stack
+adjustments. For example, the plain initializer reserves 256 B with
+`addi` and 6,032 B with `lui`, `addi` and `sub sp, sp, a0`.
+
+The plain initialization path through table population, characteristic
+creation, lock, push and copy costs
+`16 + 6288 + 288 + 48 + 96 + 160 + 64 + 0 + 16 = 6976` B.
+The secure path includes a 4,224 B runner frame, 560 B RX poll and nested
+SMP and AES calls. The secure initializer returns before the runner starts.
+Direct calls give estimates only. Indirect calls and interrupts may add
+stack use. Check response and memory copy code placement in SRAM too.
 
 Wait for the full budget plus shutdown margin before a single SRAM
 read, then reset. Never halt the live radio. Require `STATS[0] == 3`
@@ -127,6 +160,54 @@ in main and can miss unwritten frame space.
 Linux BlueZ ran the direct ATT client against a CH592 board. The checks
 used released keys. They do not establish desktop key delivery or HID
 qualification.
+
+### Revised permission and subscription checks
+
+The 30 s secure audit image (`0b7d2368c496`, ELF SHA-256 prefix) reused
+the saved bond. The sniffer saw ATT error `0x05` on HID Information,
+Report Map, a Read Blob of that map at offset 22 and Report input before
+encryption. BlueZ then read back all four information bytes and all 63
+map bytes. The board recorded five permission denials including the
+Boot command. Peak stack was 7,524 B with 3,968 B left.
+
+An initial run of the secure release (`53d009ceef1a`) stopped the
+client on link four when a Report notification arrived during a switch
+to Boot. Client timing cannot tell whether it was already in flight.
+The verifier now sends the switch or suspend command just after a fresh
+notification and still rejects any unexpected input during the change.
+
+The revised 30 s plain audit image (`98b13fe48382`) completed two
+connections with both CCCDs initially zero. Each read the full map and
+both references, exercised both modes and checked suspend and resume.
+The board submitted 9 Report and 15 Boot notifications. The sniffer saw
+9 and 13 with valid CRCs and eight zero bytes each. The client printed
+9 and 7 while the handlers were active. These counts cover different
+observation windows. The capture includes Boot notifications after
+the final mode check. Peak stack was 6,956 B with 7,296 B left.
+
+After reset, the same 120 s secure release completed five BlueZ client
+cycles. The board recorded **six** connections and closes, including one
+supervision timeout. The capture contains an extra connection attempt
+without observed ATT traffic or encryption startup. There were five LTK
+request/reply pairs, five encrypted links with the existing bond, zero
+new pairings, five rejected malformed mode commands and 25 permission
+denials. Each client saw four denied reads followed by successful
+encrypted read-back. The sniffer followed encryption startup on four
+links. Encrypted ATT checks use the client and board traces.
+
+Before registration, Report/Boot CCCDs read back as `0/0`, `1/0`,
+`1/1`, `1/1`, `1/1`. The first link subscribed to Report alone.
+The other four exercised both inputs, LEDs and suspend/resume. The board
+submitted 31 Report and 31 Boot notifications. BlueZ printed 18 and 14.
+Peak stack was 7,524 B with 3,968 B left. The board parked at stage 3
+with one verified bond and no Host, MIC or notification errors.
+
+### Earlier images at `75ba881`
+
+These runs predate the HID Information and Report Map permission fix.
+The old secure image allowed both reads before encryption. Its reconnect
+test registered both inputs on every link, so it did not independently
+verify CCCD retention.
 
 - The 120 s unencrypted audit build (ELF SHA-256 prefix `2ec2c2209680`)
   completed three connections without a reset. Each cycle read the full

@@ -7,6 +7,10 @@
 #[path = "../../../examples/ch585-hid-keyboard/src/host.rs"]
 mod host;
 
+#[cfg(all(test, feature = "demo-key"))]
+#[path = "../../../examples/ch592-hid-keyboard/src/keyboard.rs"]
+mod keyboard;
+
 /// The HCI transport and the mock time driver are process-global.
 #[cfg(test)]
 fn serialize() -> std::sync::MutexGuard<'static, ()> {
@@ -125,7 +129,7 @@ mod tests {
             );
         }
 
-        fn connect(&mut self, count: u32) {
+        fn incoming(&mut self) {
             assert!(self.controller.adv_enabled());
             self.controller.ll.adv.enabled = false;
             self.controller
@@ -144,6 +148,10 @@ mod tests {
                     peer_identity: None,
                 })
                 .unwrap();
+        }
+
+        fn connect(&mut self, count: u32) {
+            self.incoming();
             self.until("Host accepts connection", |f| {
                 f.stats.word(host::STAT_CONNECTIONS) == count
                     && f.stats.word(host::STAT_PHASE) == host::PHASE_CONNECTED
@@ -416,6 +424,103 @@ mod tests {
         expected.extend_from_slice(&handle.to_le_bytes());
         expected.extend_from_slice(data);
         expected
+    }
+
+    #[cfg(feature = "demo-key")]
+    #[test]
+    fn ch592_release_survives_mode_subscription_and_suspend_changes() {
+        use crate::keyboard;
+        use embassy_futures::join::join;
+        use embassy_futures::select::{select, Either};
+        use std::cell::Cell;
+        use trouble_host::prelude::*;
+
+        let _guard = crate::serialize();
+        let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
+        let stack = trouble_host::new(wchble::hci::new(), &mut resources)
+            .set_random_address(Address::random(host::RANDOM_ADDRESS))
+            .build();
+        let mut runner = stack.runner();
+        let mut peripheral = stack.peripheral();
+        let connected = Cell::new(false);
+        let app = async {
+            let (server, keys) = keyboard::init_gatt();
+            let adv = peripheral
+                .advertise(
+                    &Default::default(),
+                    Advertisement::ConnectableScannableUndirected {
+                        adv_data: &[2, 1, 6],
+                        scan_data: &[],
+                    },
+                )
+                .await
+                .unwrap();
+            let gatt = adv
+                .accept()
+                .await
+                .unwrap()
+                .with_attribute_server(server)
+                .unwrap();
+            keys.reset(server);
+            let mut pending_release = false;
+            connected.set(true);
+            loop {
+                match select(gatt.next(), embassy_time::Timer::after(keyboard::PERIOD)).await {
+                    Either::First(GattConnectionEvent::Gatt { event }) => {
+                        keys.handle(server, event).await
+                    }
+                    Either::First(GattConnectionEvent::Disconnected { .. }) => break,
+                    Either::First(_) => {}
+                    Either::Second(()) => keys.tick(server, &gatt, &mut pending_release).await,
+                }
+            }
+            connected.set(false);
+        };
+        let stats = host::HostStats::new();
+        let mut future = pin!(join(runner.run(), app));
+        let mut f = Fixture {
+            host: future.as_mut(),
+            stats: &stats,
+            controller: SoftRunner::new(),
+            mtu: 23,
+        };
+        f.until("advertising", |f| f.controller.adv_enabled());
+        f.incoming();
+        f.until("keyboard connected", |_| connected.get());
+        let (report, boot) = (0x19, 0x20);
+        let (mode, control) = (0x17, 0x15);
+        let press = [0, 0, 4, 0, 0, 0, 0, 0];
+        let release = [0; 8];
+        let check_tick = |f: &mut Fixture<'_, _>, handle, value: [u8; 8]| {
+            assert_eq!(f.tick(), Some(notification(handle, &value)));
+            for input in [report, boot] {
+                assert_eq!(f.read(input), value);
+            }
+        };
+        f.write(report + 1, &[1, 0], 0);
+        check_tick(&mut f, report, press);
+        f.write_cmd(mode, &[1]);
+        check_tick(&mut f, report, release);
+        check_tick(&mut f, report, press);
+        f.write_cmd(mode, &[0]);
+        assert_eq!(f.tick(), None);
+        f.write(boot + 1, &[1, 0], 0);
+        check_tick(&mut f, boot, release);
+        check_tick(&mut f, boot, press);
+        f.write(boot + 1, &[0, 0], 0);
+        assert_eq!(f.tick(), None);
+        f.write(boot + 1, &[1, 0], 0);
+        check_tick(&mut f, boot, release);
+        check_tick(&mut f, boot, press);
+        f.write_cmd(control, &[0]);
+        assert_eq!(f.tick(), None);
+        f.write_cmd(control, &[1]);
+        check_tick(&mut f, boot, release);
+        check_tick(&mut f, boot, press);
+        f.write_cmd(mode, &[1]);
+        check_tick(&mut f, report, release);
+        f.controller.bridge.disconnected(0x13);
+        f.until("keyboard disconnected", |_| !connected.get());
     }
 
     #[test]
