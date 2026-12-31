@@ -17,7 +17,7 @@ pub(crate) mod test_lock;
 pub mod transport;
 
 pub use connection::{BridgeError, ConnectionBridge, ConnectionInfo, RadioRequest, TxAcl, TxTag};
-pub use controller::{new, SoftController};
+pub use controller::{new, BootRandController, SoftController, BOOT_RAND_SAMPLES};
 pub use link::{AesFromKey, LinkExtras, NoopExtras, RunnerHost};
 pub use peripheral::{
     peripheral, pump_and_poll, BleResources, FutureIdle, IdleHook, PeripheralConfig,
