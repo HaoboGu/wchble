@@ -604,6 +604,18 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         Ok(self.slots[idx].take().unwrap().link)
     }
 
+    /// Remove `id` and drop the link in place without moving `L` onto the caller's stack.
+    pub fn discard(&mut self, id: LinkId) -> Result<(), RemoveError> {
+        let Some(idx) = self.slot_index(id) else {
+            return Err(RemoveError::NotFound);
+        };
+        if self.dispatch_refers_to_link(id) {
+            return Err(RemoveError::InFlight);
+        }
+        self.slots[idx] = None;
+        Ok(())
+    }
+
     pub fn insert_background(
         &mut self,
         window: BackgroundWindow,
@@ -971,7 +983,9 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         if self.dispatch.is_some() {
             return Err(ResetError::Busy);
         }
-        self.slots = from_fn(|_| None);
+        for slot in &mut self.slots {
+            *slot = None;
+        }
         self.background = None;
         self.last_served = None;
         Ok(())

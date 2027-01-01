@@ -18,12 +18,12 @@ use crate::rf::{LinkRadio, PhyMode, Response};
 use crate::time::InstantUs;
 
 #[inline(always)]
-fn reached(now: u32, target: u32) -> bool {
+pub(super) fn reached(now: u32, target: u32) -> bool {
     now.wrapping_sub(target) < 0x8000_0000
 }
 
 #[inline(always)]
-fn earlier(a: u32, b: u32) -> u32 {
+pub(super) fn earlier(a: u32, b: u32) -> u32 {
     if reached(a, b) {
         b
     } else {
@@ -815,9 +815,9 @@ unsafe fn step_connection<E: LinkExtras, R: LinkRadio, C: InstantUs>(
     }
 }
 
-struct RunnerExtras<'a, E: LinkExtras> {
-    inner: &'a mut E,
-    idle_until: &'a Cell<Option<(u32, u32)>>,
+pub(super) struct RunnerExtras<'a, E: LinkExtras> {
+    pub(super) inner: &'a mut E,
+    pub(super) idle_until: &'a Cell<Option<(u32, u32)>>,
 }
 
 impl<E: LinkExtras> LinkExtras for RunnerExtras<'_, E> {

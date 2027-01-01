@@ -83,7 +83,7 @@ impl SoftRunner {
         )
     }
 
-    pub(super) fn directed_target_matches(
+    pub(crate) fn directed_target_matches(
         &self,
         own_addr_type: u8,
         rx_add: bool,
