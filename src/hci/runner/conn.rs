@@ -201,12 +201,17 @@ impl SoftRunner {
     /// live link. Slot 0 alone is wrong when a peripheral link already owns it
     /// (the bridge would refuse and the Host would hang).
     pub fn connection_failed(&mut self, status: u8) -> bool {
-        for slot in 0..MAX_LINKS {
-            let bridge = self.bridge_slot_mut(slot as u8);
-            if bridge.is_connected() || bridge.is_disconnecting() || bridge.is_resetting() {
-                continue;
+        for pass in 0..2 {
+            for slot in 0..MAX_LINKS as u8 {
+                if pass == 0 && self.is_slot_establishing(slot) {
+                    continue;
+                }
+                let bridge = self.bridge_slot_mut(slot);
+                if bridge.is_connected() || bridge.is_disconnecting() || bridge.is_resetting() {
+                    continue;
+                }
+                return bridge.connection_failed(status).is_ok();
             }
-            return bridge.connection_failed(status).is_ok();
         }
         false
     }

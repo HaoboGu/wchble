@@ -97,7 +97,7 @@ pub(crate) struct FakeRadio {
     /// RX completion time the engine will read as `end` (clock + 150 us).
     last_end: Option<u32>,
     /// RX window widths requested by the engine, in half microseconds.
-    windows_armed: Vec<u32>,
+    pub(crate) windows_armed: Vec<u32>,
     /// TX start deadlines passed to `tx_basic`.
     tx_deadlines: Vec<Option<u32>>,
     /// Clock at each `rx_basic` entry (the event's RX arm times).
@@ -156,6 +156,13 @@ impl FakeRadio {
             frame: Some(frame),
             crc_ok: true,
             done_delay_us: 0,
+        }
+    }
+    pub(crate) fn delayed_frame(frame: Vec<u8>, done_delay_us: u32) -> Window {
+        Window {
+            frame: Some(frame),
+            crc_ok: true,
+            done_delay_us,
         }
     }
     pub(crate) fn bad_frame(frame: Vec<u8>) -> Window {

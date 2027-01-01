@@ -658,6 +658,16 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
                 until_us: dispatch.hard_end_us(),
             };
         }
+        // Once idle past the switch guard, drop the old release timestamp so a
+        // long idle (> half the u32 microsecond range) cannot wrap it forward.
+        if self.is_empty() {
+            if let Some(release) = self.last_release_us {
+                if now.wrapping_sub(release) >= self.guard_us {
+                    self.last_release_us = None;
+                    self.last_owner = None;
+                }
+            }
+        }
         if time_reached(now, finish) {
             return Decision::Budget;
         }
