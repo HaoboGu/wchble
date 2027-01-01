@@ -8,7 +8,18 @@ mod board;
 #[path = "../../ch592-common/store.rs"]
 mod store;
 use board::{poll_task, seed_entropy, Clock, Extras, Idle};
+
+#[cfg(not(feature = "dle"))]
 const BOND_BASE: u32 = 0x7c00;
+// Independent pages and identity: the large-value service adds a CCCD.
+#[cfg(feature = "dle")]
+const BOND_BASE: u32 = 0x7a00;
+#[cfg(feature = "dle")]
+mod pool;
+#[cfg(feature = "dle")]
+use pool::Pool;
+#[cfg(not(feature = "dle"))]
+type Pool = DefaultPacketPool;
 
 use ch5xx_hal as hal;
 use ch5xx_hal::rcc;
@@ -34,11 +45,23 @@ use wchble::rf::{new_radio_with_dma, Radio};
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use wchble_trouble::bond_manager::{to_bond, BondIdleHook, SingleBond};
 
-#[cfg(all(feature = "long-run", feature = "short-run"))]
+#[cfg(not(any(feature = "pool-2", feature = "pool-4")))]
+compile_error!("select a packet pool size");
+#[cfg(not(any(feature = "value-4", feature = "dle")))]
+compile_error!("select a value size");
+#[cfg(any(
+    all(feature = "long-run", feature = "short-run"),
+    all(
+        feature = "hold-1800",
+        any(feature = "short-run", feature = "long-run")
+    )
+))]
 compile_error!("select one duration");
 #[cfg(all(feature = "identity-adv", feature = "rpa-fast"))]
 compile_error!("identity advertising does not rotate the local address");
-const SECONDS: u32 = if cfg!(feature = "short-run") {
+const SECONDS: u32 = if cfg!(feature = "hold-1800") {
+    1860
+} else if cfg!(feature = "short-run") {
     30
 } else if cfg!(feature = "long-run") {
     360
@@ -52,21 +75,28 @@ const FEATURES: [u8; 8] = feature_bits(&[
     FEATURE_LE_DATA_LENGTH_EXTENSION,
 ]);
 // Example identity, in wire order. Independent of the unencrypted fixture.
+#[cfg(feature = "dle")]
+const IDENTITY: [u8; 6] = [0x92, 0x12, 0x00, 0xee, 0xff, 0xc2];
+#[cfg(not(feature = "dle"))]
 const IDENTITY: [u8; 6] = [0x92, 0x02, 0x00, 0xee, 0xff, 0xc2];
 const SERVICE: Uuid = Uuid::new_long(0x00001000_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
 const VALUE: Uuid = Uuid::new_long(0x00001001_b0cd_11ec_871f_d45ddf138840u128.to_le_bytes());
-type Host = Stack<'static, SoftController, DefaultPacketPool>;
-type Resources = HostResources<DefaultPacketPool, 1, 1, 1, 1>;
-type Server = AttributeServer<'static, NoopRawMutex, DefaultPacketPool, 3, 1>;
+type Host = Stack<'static, SoftController, Pool>;
+type Resources = HostResources<Pool, 1, 1, 1, 1>;
+const SIZE: usize = if cfg!(feature = "dle") { 244 } else { 4 };
+const ATTRS: usize = if cfg!(feature = "dle") { 4 } else { 3 };
+type Server = AttributeServer<'static, NoopRawMutex, Pool, ATTRS, 1>;
+type Value = Characteristic<[u8; SIZE]>;
 static BLE: StaticCell<BleResources<Ch592Aes>> = StaticCell::new();
 static SCRATCH: StaticCell<DmaBuf<RX_DMA_MIN>> = StaticCell::new();
 static RESOURCES: StaticCell<Resources> = StaticCell::new();
 static STACK: StaticCell<Host> = StaticCell::new();
 static SERVER: StaticCell<Server> = StaticCell::new();
-static STORAGE: StaticCell<[u8; 4]> = StaticCell::new();
+static STORAGE: StaticCell<[u8; SIZE]> = StaticCell::new();
 
 #[no_mangle]
-pub static STATS: [AtomicU32; 44] = [const { AtomicU32::new(0) }; 44];
+pub static STATS: [AtomicU32; WORDS] = [const { AtomicU32::new(0) }; WORDS];
+const WORDS: usize = if cfg!(feature = "dle") { 58 } else { 44 };
 fn put(i: usize, v: u32) {
     STATS[i].store(v, Ordering::Relaxed);
 }
@@ -103,25 +133,31 @@ fn init_host(controller: SoftController, store: &store::Store) -> &'static Host 
 }
 
 #[inline(never)]
-fn init_gatt() -> (&'static Server, u16) {
-    let mut table: AttributeTable<'_, NoopRawMutex, 3> = AttributeTable::new();
+fn init_gatt() -> (&'static Server, Value) {
+    let mut table: AttributeTable<'_, NoopRawMutex, ATTRS> = AttributeTable::new();
     let mut vendor = table.add_service(Service::new(SERVICE));
-    let value = vendor
-        .add_characteristic(
-            VALUE,
-            [CharacteristicProp::Read, CharacteristicProp::Write],
-            42u32,
-            STORAGE.init([0; 4]),
-        )
+    use CharacteristicProp::{Read, Write};
+    #[cfg(feature = "dle")]
+    let (properties, initial) = (&[Read, Write, CharacteristicProp::Notify][..], [0; SIZE]);
+    #[cfg(not(feature = "dle"))]
+    let (properties, initial) = (&[Read, Write][..], 42u32.to_le_bytes());
+    let builder = vendor
+        .add_characteristic(VALUE, properties, initial, STORAGE.init([0; SIZE]))
         .read_permission(PermissionLevel::EncryptionRequired)
-        .write_permission(PermissionLevel::EncryptionRequired)
-        .build();
+        .write_permission(PermissionLevel::EncryptionRequired);
+    #[cfg(feature = "dle")]
+    let builder = builder.cccd_permission(PermissionLevel::EncryptionRequired);
+    let value = builder.build();
     vendor.build();
-    (SERVER.init(AttributeServer::new(table)), value.handle)
+    (SERVER.init(AttributeServer::new(table)), value)
 }
 
-async fn app(host: &Host, enrollment: &SingleBond, server: &Server, handle: u16) -> ! {
+async fn app(host: &Host, enrollment: &SingleBond, server: &Server, value: Value) -> ! {
+    let handle = value.handle;
     let mut peripheral = host.peripheral();
+    #[cfg(feature = "dle")]
+    let adv = b"\x02\x01\x06\x0a\x09ch592-dle";
+    #[cfg(not(feature = "dle"))]
     let adv = b"\x02\x01\x06\x0d\x09ch592-secure";
     loop {
         let mut params = AdvertisementParameters::default();
@@ -237,6 +273,8 @@ async fn app(host: &Host, enrollment: &SingleBond, server: &Server, handle: u16)
                         drop(event.into_payload());
                         continue;
                     }
+                    #[cfg(feature = "dle")]
+                    let mut notify = false;
                     let reply = match event {
                         GattEvent::Read(read) if read.handle() == handle => {
                             inc(9);
@@ -246,11 +284,18 @@ async fn app(host: &Host, enrollment: &SingleBond, server: &Server, handle: u16)
                             .payload()
                             .incoming()
                         {
-                            AttClient::Request(AttReq::Write { data, .. }) if data.len() == 4 => {
+                            AttClient::Request(AttReq::Write { data, .. })
+                                if data.len() == SIZE =>
+                            {
+                                #[cfg(feature = "dle")]
+                                {
+                                    put(46, gatt.raw().att_mtu().into());
+                                    notify = value.should_notify(&gatt);
+                                }
                                 inc(10);
                                 write.accept()
                             }
-                            AttClient::Request(AttReq::Write { data, .. }) if data.len() > 4 => {
+                            AttClient::Request(AttReq::Write { data, .. }) if data.len() > SIZE => {
                                 write.reject(AttErrorCode::INVALID_ATTRIBUTE_VALUE_LENGTH)
                             }
                             _ => write.reject(AttErrorCode::new(0x80)),
@@ -258,7 +303,22 @@ async fn app(host: &Host, enrollment: &SingleBond, server: &Server, handle: u16)
                         other => other.accept(),
                     };
                     match reply {
-                        Ok(reply) => reply.send().await,
+                        Ok(reply) => {
+                            reply.send().await;
+                            #[cfg(feature = "dle")]
+                            if notify {
+                                // Use the committed attribute in place. No 244 B
+                                // value is held across an await in the Host future.
+                                let result = value.with_raw_value(server, |data| {
+                                    value.try_notify_raw(&gatt, data, false)
+                                });
+                                if matches!(result, Some(Ok(()))) {
+                                    inc(47);
+                                } else {
+                                    inc(11);
+                                }
+                            }
+                        }
                         Err(_) => inc(11),
                     }
                 }
@@ -333,13 +393,13 @@ fn main() -> ! {
     runner.soft_mut().ll.adv.chsel = true;
     let mut store = store::load(hal::flash::Flash::new(p.FLASHROM)).unwrap_or_else(|e| park(e));
     let stack = init_host(controller, &store);
-    let (server, handle) = init_gatt();
+    let (server, value) = init_gatt();
     let enrollment = SingleBond::new(store.boot_bonds()).unwrap_or_else(|| park(13));
     let (mut rx, mut control, mut tx) = stack.runner().split();
     let mut tx = core::pin::pin!(tx.run());
     let mut rx = core::pin::pin!(rx.run());
     let mut control = core::pin::pin!(control.run());
-    let mut app = core::pin::pin!(app(stack, &enrollment, server, handle));
+    let mut app = core::pin::pin!(app(stack, &enrollment, server, value));
     let mut future = core::pin::pin!(core::future::poll_fn(|cx| {
         poll_task(tx.as_mut(), cx);
         poll_task(rx.as_mut(), cx);
@@ -362,7 +422,7 @@ fn main() -> ! {
         &mut radio,
         &clock,
         &mut idle,
-        &mut Extras,
+        &mut Extras::<{ cfg!(feature = "dle") }>,
         PeripheralConfig::new(FEATURES).with_duration_us(SECONDS * 1_000_000),
     );
     if outcome != PeripheralOutcome::BudgetElapsed {
@@ -370,6 +430,12 @@ fn main() -> ! {
     }
     enrollment.flush(&mut store, &clock, None);
     let verified = verify_saved(&mut store, stack, &enrollment);
+    #[cfg(feature = "dle")]
+    {
+        put(51, runner.soft().bridge.tx_rejected());
+        put(52, runner.soft().bridge.tx_outstanding() as u32);
+        put(53, Pool::capacity() as u32);
+    }
     put(33, store.boot_bonds().len() as u32);
     put(34, store.max_save_us());
     let stats = runner.soft().privacy_stats();

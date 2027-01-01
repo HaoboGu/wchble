@@ -71,6 +71,9 @@ pub trait LinkExtras {
     fn diag_acl_raw(&mut self, _llid: u8, _payload: &[u8], _ciphertext: bool) {}
     #[inline(always)]
     fn diag_acl_tx(&mut self, _llid: u8, _payload: &[u8]) {}
+    /// A live in-flight ACL packet returned its credit exactly once.
+    #[inline(always)]
+    fn diag_acl_acked(&mut self) {}
     #[inline(always)]
     fn diag_acl_plain(&mut self, _llid: u8, _payload: &[u8]) {}
     #[inline(always)]
@@ -355,7 +358,11 @@ impl<X: LinkExtras> LinkHost for RunnerHost<'_, X> {
     }
     #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
     fn ack_tx(&mut self, tag: TxTag) -> bool {
-        self.live() && self.bridge_mut().ack_tx(tag)
+        let accepted = self.live() && self.bridge_mut().ack_tx(tag);
+        if accepted {
+            self.extras.diag_acl_acked();
+        }
+        accepted
     }
 
     fn is_connected(&self) -> bool {
@@ -1097,6 +1104,34 @@ mod tests {
         assert!(b.soft.bridge.is_connected(), "the stale close is a no-op");
         assert_eq!(b.soft.bridge.link_key(), new);
         assert!(transport::try_receive_controller_packet().is_none());
+    }
+
+    #[test]
+    fn acl_diagnostic_counts_only_returned_credits() {
+        struct Observer(usize);
+        impl LinkExtras for Observer {
+            type Aes = crate::crypto::Aes128;
+
+            fn diag_acl_acked(&mut self) {
+                self.0 += 1;
+            }
+        }
+        let _serial = serial();
+        let mut soft = SoftRunner::new();
+        soft.bridge.connected(info_on(1)).unwrap();
+        let data = [0xab; crate::hci::connection::ACL_HOST_PACKET_LENGTH];
+        soft.bridge.enqueue_tx(&acl_packet(1, &data)).unwrap();
+        let mut host = RunnerHost::new(&mut soft, Observer(0));
+        let tx = host.take_tx_acl().unwrap();
+        assert_eq!(&tx.bytes[..tx.len], &data);
+        #[cfg(feature = "ll-packet-128")]
+        assert_eq!(tx.bytes.len(), 124);
+        #[cfg(not(feature = "ll-packet-128"))]
+        assert_eq!(tx.bytes.len(), 251);
+        assert_eq!(host.extras().0, 0);
+        assert!(host.ack_tx(tx.tag));
+        assert!(!host.ack_tx(tx.tag));
+        assert_eq!(host.extras().0, 1);
     }
 
     #[test]

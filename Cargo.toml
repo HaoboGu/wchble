@@ -63,7 +63,7 @@ pollster = "0.4"
 default = []
 # Select at most one chip family backend for rf::family.
 ch32v208 = []
-ch572 = []
+ch572 = ["dep:critical-section"]
 ch573 = []
 # Test-only CH573 first-RX-window register timestamps.
 ch573-window-diag = ["ch573"]
@@ -85,6 +85,8 @@ controller = ["dep:bt-hci", "dep:critical-section", "dep:embassy-sync", "dep:emb
 # Queue depth only. Per link: 4 events and one RX packet. One shared ACL credit.
 # The controller-to-host channel has two entries. Packet width is unchanged.
 hci-compact = []
+# Keep compact RX and event queues, reserve two TX slots per link.
+hci-compact-2tx = ["hci-compact"]
 # One scheduler/HCI slot and two command slots. Keeps the usual RF placement.
 single-link = []
 # Legacy preset: compact queues, one link (two with dual-link), reduced

@@ -7,6 +7,12 @@ edition = "2021"
 publish = false
 
 [features]
+default = ["value-4", "pool-4"]
+value-4 = ["trouble-host/default-packet-pool-mtu-128"]
+dle = ["trouble-host/default-packet-pool-mtu-251", "wchble/ll-packet-128"]
+pool-4 = ["trouble-host/default-packet-pool-size-4"]
+pool-2 = ["trouble-host/default-packet-pool-size-2"]
+hold-1800 = []
 short-run = []
 long-run = []
 rpa-fast = []
@@ -19,7 +25,7 @@ wchble = { path = "../..", features = ["ch592", "controller", "small-ram-highcod
 wchble-trouble = { path = "../../crates/wchble-trouble", features = ["time-driver", "aes-ch592", "rng", "bond-manager"] }
 p256-min = { path = "../../crates/p256-min", features = ["embassy-crypto"] }
 trouble-host = { path = "../../../trouble/host", default-features = false, features = [
-    "peripheral", "gatt", "security", "default-packet-pool-size-4", "default-packet-pool-mtu-128",
+    "peripheral", "gatt", "security", "default-packet-pool",
 ] }
 embassy-sync = { version = "0.8", default-features = false }
 embassy-time = { version = "0.5.1", features = ["tick-hz-1_000_000"] }
