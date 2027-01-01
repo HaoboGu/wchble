@@ -33,6 +33,11 @@ use wchble::storage::DualCopyStore;
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use {panic_halt as _, portable_atomic as _};
 
+#[cfg(any(feature = "pp", feature = "cp"))]
+const _: () = assert!(
+    wchble::hci::transport::MAX_LINKS >= 2,
+    "dual-role firmware needs at least two slots"
+);
 #[cfg(all(feature = "pp", feature = "cp"))]
 compile_error!("`pp` and `cp` are separate acceptance images; enable one");
 #[cfg(all(feature = "x1b-2m", any(feature = "pp", feature = "cp")))]
@@ -2621,8 +2626,82 @@ fn cp_loop<F: Future>(
     }
 }
 
+// Keep the entire ADV -> RX -> SCAN_RSP exchange together. In particular,
+// returning to flash between receiving SCAN_REQ and arming TX costs T_IFS.
+// Only a non-scan PDU needs further work in the foreground loop.
+//
+// SAFETY: the caller keeps rx valid until confirmed idle or reset.
+#[cfg(not(any(feature = "pp", feature = "cp", feature = "x2-ext-adv")))]
+#[cfg_attr(feature = "split-highcode", link_section = ".highcode", inline(never))]
+#[cfg_attr(not(feature = "split-highcode"), inline(always))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn advertise_channel<F: Future>(
+    radio: &mut Ch585Radio,
+    soft: &mut SoftRunner,
+    extras: Extra<'_, F>,
+    channel: u8,
+    adv: &[u8],
+    rsp: &[u8],
+    rx: &mut DmaBuf<RX_DMA_MIN>,
+    finish: u32,
+) -> Option<wchble::ll::link::Received> {
+    use wchble::ll::link::RxResult;
+    let clock = extras.clock;
+    radio.set_channel(channel).unwrap();
+    inc(3);
+    // SAFETY: tx_basic completes DMA or stops the engine before returning.
+    if unsafe { radio.tx_basic(clock, adv, 0, None) }.is_err() {
+        inc(5);
+        stop(radio, clock);
+        return None;
+    }
+    inc(4);
+    let result = {
+        let mut host = wchble::hci::link::RunnerHost::new(soft, extras);
+        // SAFETY: the caller supplies static storage. Stopped parks below.
+        unsafe {
+            wchble::ll::link::receive(
+                radio,
+                clock,
+                &mut host,
+                rx,
+                clock.now_us().wrapping_add(600),
+                finish,
+                700,
+                &mut [0; 2],
+            )
+        }
+    };
+    let packet = match result {
+        RxResult::Packet(packet) => packet,
+        RxResult::Missed => return None,
+        RxResult::Stopped => {
+            inc(22);
+            put(2, 0xee);
+            park();
+        }
+    };
+    let pdu = &rx.0[..packet.len];
+    if !soft.ll.adv.validate_scan_req(pdu, packet.crc_ok) {
+        return Some(packet);
+    }
+    // Network-mode peers must scan us at an RPA (Vol 6 Part B §6.2.1).
+    let scanner = [pdu[2], pdu[3], pdu[4], pdu[5], pdu[6], pdu[7]];
+    if soft.scan_request_allowed(scanner, pdu[0] & 0x40 != 0) {
+        inc(10);
+        // SAFETY: tx_basic completes DMA, rejects late TX or stops on error.
+        match unsafe { radio.tx_basic(clock, rsp, 0, Some(packet.end.wrapping_add(120))) } {
+            Ok(()) => inc(11),
+            Err(wchble::Error::Late) => inc(12),
+            Err(_) => inc(5),
+        }
+        stop(radio, clock);
+    }
+    None
+}
+
 #[entry]
-#[link_section = ".highcode"]
+#[cfg_attr(not(feature = "split-highcode"), link_section = ".highcode")]
 fn main() -> ! {
     let _p = hal::init(rcc::Config::hse_nearest(Hertz(60_000_000)).into());
     // HSE/PLL nominal is more accurate than the RC-referenced delay estimate.
@@ -3053,18 +3132,10 @@ fn main() -> ! {
                 if reached(clock.now_us(), finish) {
                     break;
                 }
-                radio.set_channel(channel).unwrap();
-                inc(3);
-                // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops
-                // the engine on error; the frame only has to live for the call.
-                if unsafe { radio.tx_basic(&clock, &adv_buf.0[..adv_len], 0, None) }.is_err() {
-                    inc(5);
-                    stop(&mut radio, &clock);
-                    continue;
-                }
-                inc(4);
-                let packet = {
-                    let mut host = wchble::hci::link::RunnerHost::new(
+                // SAFETY: rx is a static cell. A failed stop parks inside the exchange.
+                let Some(packet) = (unsafe {
+                    advertise_channel(
+                        &mut radio,
                         &mut soft,
                         Extra {
                             app: app.as_mut(),
@@ -3075,53 +3146,17 @@ fn main() -> ! {
                             #[cfg(feature = "secure")]
                             att_store: &mut att_store,
                         },
-                    );
-                    // SAFETY: rx is a static cell; Stopped parks without reuse.
-                    unsafe {
-                        wchble::ll::link::receive(
-                            &mut radio,
-                            &clock,
-                            &mut host,
-                            rx,
-                            clock.now_us().wrapping_add(600),
-                            finish,
-                            700,
-                            &mut [0; 2],
-                        )
-                    }
-                };
-                let packet = match packet {
-                    wchble::ll::link::RxResult::Packet(packet) => packet,
-                    wchble::ll::link::RxResult::Missed => continue,
-                    wchble::ll::link::RxResult::Stopped => {
-                        inc(22);
-                        put(2, 0xee);
-                        park();
-                    }
+                        channel,
+                        &adv_buf.0[..adv_len],
+                        &rsp_buf.0[..rsp_len],
+                        rx,
+                        finish,
+                    )
+                }) else {
+                    continue;
                 };
                 let pdu = &rx.0[..packet.len];
-                if soft.ll.adv.validate_scan_req(pdu, packet.crc_ok) {
-                    // Network-mode peers must scan us at an RPA (Vol 6 Part B §6.2.1).
-                    let scanner = [pdu[2], pdu[3], pdu[4], pdu[5], pdu[6], pdu[7]];
-                    if soft.scan_request_allowed(scanner, pdu[0] & 0x40 != 0) {
-                        inc(10);
-                        // SAFETY: `tx_basic` completes the DMA, starts none on `Late`, or stops the
-                        // engine on error; the response frame only has to live for the call.
-                        match unsafe {
-                            radio.tx_basic(
-                                &clock,
-                                &rsp_buf.0[..rsp_len],
-                                0,
-                                Some(packet.end.wrapping_add(120)),
-                            )
-                        } {
-                            Ok(()) => inc(11),
-                            Err(wchble::Error::Late) => inc(12),
-                            Err(_) => inc(5),
-                        }
-                        stop(&mut radio, &clock);
-                    }
-                } else if pdu[0] & 0x0f == 5 {
+                if pdu[0] & 0x0f == 5 {
                     inc(13);
                     match ConnectParams::parse(
                         pdu,

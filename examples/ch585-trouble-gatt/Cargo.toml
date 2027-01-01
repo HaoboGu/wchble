@@ -8,6 +8,12 @@ publish = false
 
 [features]
 default = []
+# Keep the timed advertising exchange in SRAM, move main to Flash.
+split-highcode = []
+# Only change HCI topology and queue depth. Does not move LL or RF code.
+compact-peripheral = ["wchble/single-link", "wchble/hci-compact"]
+# Independent Trouble Host packet pool. Does not change HCI credits or MTU.
+host-pool-8 = ["trouble-host/default-packet-pool-size-8"]
 long-run = []
 # S2: LE Secure Connections Just Works through Trouble's security feature.
 # The RustCrypto backend supplies AES-128 ECB/CMAC and P-256 ECDH; the RNG
@@ -102,3 +108,9 @@ embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git",
 strip = false
 lto = true
 opt-level = 3
+
+# Opt-in size comparison. Validate radio timing separately from release.
+[profile.size]
+inherits = "release"
+codegen-units = 1
+opt-level = "s"
