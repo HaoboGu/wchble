@@ -602,29 +602,29 @@ fn open(runner: &mut SoftRunner) {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
-fn acl_five_real_slots_and_more_than_five_credit_cycles() {
+fn full_width_acl_packets_recycle_every_credit() {
+    const WIDTH: usize = ACL_DATA_PACKET_LENGTH as usize;
     let _guard = test_lock();
     transport::drain_channels_for_test();
     let mut runner = SoftRunner::new();
     open(&mut runner);
-    for cycle in 0..4 {
-        for n in 0..5 {
+    for cycle in 0..6 {
+        for n in 0..ACL_CREDITS as u16 {
             runner
                 .bridge
-                .enqueue_tx(&acl(1, n % 2, &[cycle as u8; 251]))
+                .enqueue_tx(&acl(1, n % 2, &[cycle as u8; WIDTH]))
                 .unwrap();
         }
         assert_eq!(
             runner.bridge.enqueue_tx(&acl(1, 0, &[0])),
             Err(BridgeError::Full)
         );
-        let mut tags = [None; 5];
+        let mut tags = [None; ACL_CREDITS as usize];
         for (n, tag) in tags.iter_mut().enumerate() {
             let tx = runner.bridge.take_tx_acl().unwrap();
             assert_eq!(tx.llid, if n % 2 == 0 { 2 } else { 1 });
-            assert_eq!(tx.len, 251);
-            assert_eq!(&tx.bytes[..tx.len], &[cycle as u8; 251]);
+            assert_eq!(tx.len, WIDTH);
+            assert_eq!(&tx.bytes[..tx.len], &[cycle as u8; WIDTH]);
             *tag = Some(tx.tag);
         }
         assert!(runner.bridge.take_tx_acl().is_none());
@@ -642,7 +642,7 @@ fn acl_five_real_slots_and_more_than_five_credit_cycles() {
             transport::try_receive_controller_packet()
                 .unwrap()
                 .payload(),
-            &[0x13, 5, 1, 1, 0, 5, 0]
+            &[0x13, 5, 1, 1, 0, ACL_CREDITS, 0]
         );
         assert!(!runner.pump_once());
     }
@@ -895,7 +895,7 @@ fn le_set_data_length_queues_a_request_for_a_live_handle() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn data_length_requests_are_taken_per_link() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -1027,7 +1027,7 @@ fn reset_clears_privacy_state() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 fn close_drops_link_state_but_reset_clears_global_configuration() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -1601,7 +1601,6 @@ fn directed_adv_rpa_target_needs_local_resolution() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
 fn rx_backpressure_pb_mapping_and_empty_control_packets() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -1613,7 +1612,7 @@ fn rx_backpressure_pb_mapping_and_empty_control_packets() {
         runner.bridge.receive_acl(3, &[0]),
         Err(BridgeError::InvalidPacket)
     );
-    for n in 0..5 {
+    for n in 0..super::super::connection::RX_CAPACITY as u8 {
         assert!(runner.bridge.can_receive_acl(2, 27));
         runner
             .bridge
@@ -1631,7 +1630,7 @@ fn rx_backpressure_pb_mapping_and_empty_control_packets() {
             .payload()[..3],
         &[0x3e, 19, 1]
     );
-    for n in 0..5 {
+    for n in 0..super::super::connection::RX_CAPACITY as u8 {
         assert!(runner.pump_once());
         let packet = transport::try_receive_controller_packet().unwrap();
         assert_eq!(packet.kind, PacketKind::AclData);
@@ -1642,7 +1641,7 @@ fn rx_backpressure_pb_mapping_and_empty_control_packets() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 fn transport_full_retains_lifecycle_acl_and_command_reply() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2095,7 +2094,7 @@ fn le_phy_commands_validate_masks_and_the_handle() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 fn update_mask_and_lifecycle_slots_remain_bounded() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2143,13 +2142,12 @@ fn update_mask_and_lifecycle_slots_remain_bounded() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
 fn stale_full_input_cannot_cross_handle_reuse() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
     let mut runner = SoftRunner::new();
     open(&mut runner);
-    for _ in 0..5 {
+    for _ in 0..ACL_CREDITS {
         runner.bridge.enqueue_tx(&acl(1, 0, &[1])).unwrap();
     }
     transport::try_send_host_packet(acl(1, 0, &[99])).unwrap();
@@ -2272,7 +2270,7 @@ fn le_read_buffer_size() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 fn acl_credits_report_cap_rejects_values_above_the_pool() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2421,7 +2419,7 @@ fn create_connection_status_and_cancel_failure_event() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 fn filter_duplicates_suppresses_by_device_address() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2480,7 +2478,7 @@ fn filter_duplicates_suppresses_by_device_address() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 fn filter_duplicates_retains_the_window_across_a_mode_change() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2532,7 +2530,7 @@ fn filter_duplicates_retains_the_window_across_a_mode_change() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 fn filter_duplicates_keeps_one_slot_per_device() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2718,7 +2716,7 @@ fn initiator_policy_one_uses_the_accept_list() {
 }
 
 #[test]
-#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
+#[cfg(not(single_link))]
 fn cancel_with_a_live_link_reports_on_the_free_slot() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2750,7 +2748,7 @@ fn cancel_with_a_live_link_reports_on_the_free_slot() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(any(single_link, feature = "hci-compact")))]
 fn acl_credit_ledger_spans_both_links_and_ncp_conserves() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2854,7 +2852,7 @@ fn scan_enable_rejects_reserved_filter_duplicates() {
 }
 
 #[test]
-#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
+#[cfg(not(single_link))]
 fn one_connected_link_still_allows_scanning_and_initiating() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -2877,7 +2875,7 @@ fn one_connected_link_still_allows_scanning_and_initiating() {
 }
 
 #[test]
-#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
+#[cfg(not(single_link))]
 fn a_full_link_set_refuses_scanning_and_initiating() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3549,14 +3547,14 @@ fn info_h(handle: u16) -> super::super::connection::ConnectionInfo {
     }
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn connect_two(runner: &mut SoftRunner) {
     runner.bridge_slot_mut(0).connected(info_h(1)).unwrap();
     runner.bridge_slot_mut(1).connected(info_h(2)).unwrap();
     drain_controller(runner);
 }
 
-#[cfg(any(not(feature = "small-ram"), feature = "dual-link"))]
+#[cfg(not(single_link))]
 fn connect_all(runner: &mut SoftRunner) {
     for slot in 0..MAX_LINKS {
         runner
@@ -3568,7 +3566,7 @@ fn connect_all(runner: &mut SoftRunner) {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn two_slots_share_the_handle_namespace_but_keep_separate_tags() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3598,7 +3596,7 @@ fn two_slots_share_the_handle_namespace_but_keep_separate_tags() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn closing_one_link_keeps_the_other_links_state() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3657,7 +3655,7 @@ fn a_stale_close_does_not_touch_a_reused_handle() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(any(single_link, feature = "hci-compact")))]
 fn pump_alternates_between_filled_links() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3677,7 +3675,7 @@ fn pump_alternates_between_filled_links() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(any(single_link, feature = "hci-compact")))]
 fn a_blocked_link_does_not_block_the_other_links_output() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3704,7 +3702,7 @@ fn a_blocked_link_does_not_block_the_other_links_output() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(any(single_link, feature = "hci-compact")))]
 fn a_full_link_does_not_starve_the_other() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3732,7 +3730,7 @@ fn a_full_link_does_not_starve_the_other() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn reset_is_global_across_both_slots() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3768,7 +3766,7 @@ fn reset_is_global_across_both_slots() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn a_handle_cannot_reopen_elsewhere_before_its_lifecycle_event_is_delivered() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3806,7 +3804,7 @@ fn a_handle_cannot_reopen_elsewhere_before_its_lifecycle_event_is_delivered() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn a_handle_cannot_reopen_elsewhere_while_old_link_events_are_queued() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3867,7 +3865,7 @@ fn reconnecting_in_the_same_slot_keeps_its_events_in_order() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn security_pending_is_per_link_and_survives_the_other_close() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3924,7 +3922,7 @@ fn security_pending_is_per_link_and_survives_the_other_close() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn the_n1_close_entry_cannot_retire_the_other_link() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -3958,7 +3956,7 @@ fn the_n1_close_entry_cannot_retire_the_other_link() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn encryption_requests_are_queued_per_link() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -4002,7 +4000,7 @@ fn encryption_requests_are_queued_per_link() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn close_link_slot_retires_only_that_links_security_work() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -4038,7 +4036,7 @@ fn close_link_slot_retires_only_that_links_security_work() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(any(single_link, feature = "hci-compact")))]
 fn a_busy_output_does_not_starve_input() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -4064,7 +4062,7 @@ fn a_busy_output_does_not_starve_input() {
 }
 
 #[test]
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(any(single_link, feature = "hci-compact")))]
 fn a_full_link_does_not_hold_the_shared_input() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
@@ -4132,7 +4130,7 @@ fn reset_while_only_a_background_role_runs_waits_for_the_radio() {
     }
 }
 
-#[cfg(all(feature = "dual-link", feature = "ll-packet-128"))]
+#[cfg(all(not(single_link), feature = "hci-compact"))]
 #[test]
 fn dual_in_place_runner_routes_full_packets_with_one_shared_credit() {
     let _guard = test_lock();
@@ -4143,10 +4141,7 @@ fn dual_in_place_runner_routes_full_packets_with_one_shared_credit() {
         SoftRunner::new_in_place(storage.as_mut_ptr());
         storage.assume_init_mut()
     };
-    assert_eq!(
-        (MAX_LINKS, ACL_CREDITS, ACL_DATA_PACKET_LENGTH),
-        (2, 1, 124)
-    );
+    assert_eq!((MAX_LINKS, ACL_CREDITS), (2, 1));
     open(runner);
     let mut central = info_h(2);
     central.role = crate::ll::Role::Central;
@@ -4155,7 +4150,7 @@ fn dual_in_place_runner_routes_full_packets_with_one_shared_credit() {
 
     for slot in [1u8, 0, 1] {
         let handle = u16::from(slot) + 1;
-        let data = [slot; 124];
+        let data = [slot; ACL_DATA_PACKET_LENGTH as usize];
         transport::try_send_host_packet(acl(handle, 0, &data)).unwrap();
         assert!(runner.pump_once());
         let tx = runner.bridge_slot_mut(slot).take_tx_acl().unwrap();
@@ -4174,9 +4169,9 @@ fn dual_in_place_runner_routes_full_packets_with_one_shared_credit() {
     assert!(!runner.bridge_slot(1).is_connected());
 }
 
-#[cfg(all(feature = "small-ram", not(feature = "dual-link")))]
+#[cfg(single_link)]
 #[test]
-fn small_ram_runs_one_link_slot_and_reuses_it() {
+fn single_slot_is_reusable() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
     let mut runner = SoftRunner::new();
@@ -4192,9 +4187,9 @@ fn small_ram_runs_one_link_slot_and_reuses_it() {
     assert!(runner.any_link_connected());
 }
 
-#[cfg(feature = "small-ram")]
+#[cfg(feature = "hci-compact")]
 #[test]
-fn small_ram_event_queue_keeps_a_lifecycle_slot() {
+fn compact_event_queue_keeps_a_lifecycle_slot() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
     let mut runner = SoftRunner::new();
@@ -5429,9 +5424,9 @@ fn sync_lifecycle_events_queue_in_order_under_backpressure() {
     );
 }
 
-#[cfg(feature = "small-ram")]
+#[cfg(feature = "hci-compact")]
 #[test]
-fn small_ram_reports_one_acl_credit() {
+fn compact_rings_report_one_acl_credit() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
     let mut runner = SoftRunner::new();

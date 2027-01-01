@@ -75,15 +75,21 @@ ch573-poll-gap = ["ch573-miss-snapshot"]
 ch583 = ["dep:critical-section"]
 ch585 = []
 ch592 = []
+# CH592 response path in SRAM, bulk LL in Flash. Independent of HCI storage.
+ch592-tifs = ["ch592"]
 # Latch the actual CH592 completion and stop polls for finite board runs.
 ch592-radio-audit = ["ch592"]
 ch595 = []
 # Soft HCI + LL surface for Trouble Host (`ExternalController` + runner).
 controller = ["dep:bt-hci", "dep:critical-section", "dep:embassy-sync", "dep:embedded-io"]
-# Small static HCI rings for MCUs that also carry the Host in a few KiB of
-# SRAM (CH573: 18 KiB). Cuts per-link events 16->4, RX 5->2, ACL 5->2 and
-# controller command slots 4->2. Not for throughput tests.
-small-ram = []
+# Queue depth only. Per link: 4 events and one RX packet. One shared ACL credit.
+# The controller-to-host channel has two entries. Packet width is unchanged.
+hci-compact = []
+# One scheduler/HCI slot and two command slots. Keeps the usual RF placement.
+single-link = []
+# Legacy preset: compact queues, one link (two with dual-link), reduced
+# highcode and chip-specific memory settings. Not for throughput tests.
+small-ram = ["hci-compact"]
 # Keep the small HCI rings while placing the LL/RF/HCI response path in
 # `.highcode` RAM. CH582/CH583 and CH592 only; other small-RAM builds stay unchanged.
 small-ram-highcode = ["small-ram"]
@@ -102,10 +108,9 @@ ch573-dle = ["ch573", "ll-packet-128"]
 # Bound data-channel buffers to 124 plaintext octets plus MIC.
 ll-packet-128 = ["small-ram", "hci-packet-128"]
 # Four concurrent links (1 peripheral + 3 central). Requires the larger
-# non-small-ram HCI rings; not available together with `small-ram`.
+# HCI rings. Incompatible with hci-compact, small-ram and single-link.
 multi-link = []
-# Two concurrent links (1 peripheral + 1 central) while keeping `small-ram`
-# ring depths and Flash-resident `.highcode`.
+# Restore two concurrent links with the small-ram preset.
 dual-link = []
 # Host-side HID-over-GATT report-map parsing (chip independent).
 hogp = []

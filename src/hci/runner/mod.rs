@@ -281,7 +281,7 @@ pub struct SoftRunner {
     pub ll: LinkLayer,
     /// Slot 0. Kept as a named field so existing N=1 callers keep their wiring.
     pub bridge: ConnectionBridge,
-    /// Slots 1..MAX_LINKS. Empty on `small-ram`; two or four entries otherwise.
+    /// Additional slots after slot zero. Empty for single-link configurations.
     bridges: [ConnectionBridge; MAX_LINKS - 1],
     /// Next slot to poll for output, so neither link starves the other.
     flush_slot: u8,

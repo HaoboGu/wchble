@@ -639,13 +639,26 @@ mod tests {
         fixture.inject_fragment(0, 1, &request[6..]);
         fixture.inject_fragment(1, 1, &request[5..]);
 
-        for slot in 0..2 {
-            let replies = fixture.collect(slot);
-            assert!(
-                replies.iter().any(|pdu| pdu.len() == 5
-                    && pdu[0] == 0x0b
-                    && pdu[1..] == 0x1122_3344u32.to_le_bytes()),
-                "slot {slot} did not reassemble its read: {replies:02x?}"
+        // With one shared ACL credit, either link can transmit first.
+        // ACK both on each pump so the other link can make progress.
+        let mut replies = [Vec::new(), Vec::new()];
+        let mut quiet = 0;
+        for _ in 0..PUMP_LIMIT {
+            fixture.pump();
+            let mut progress = false;
+            for (slot, out) in replies.iter_mut().enumerate() {
+                progress |= fixture.take_replies(slot as u8, out);
+            }
+            quiet = if progress { 0 } else { quiet + 1 };
+            if quiet >= 8 && replies.iter().all(|out| !out.is_empty()) {
+                break;
+            }
+        }
+        for (slot, out) in replies.iter().enumerate() {
+            assert_eq!(
+                out.as_slice(),
+                &[vec![0x0b, 0x44, 0x33, 0x22, 0x11]],
+                "slot {slot} should return exactly one read response"
             );
         }
     }

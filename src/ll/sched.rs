@@ -13,17 +13,15 @@ use core::array::from_fn;
 
 use super::conn::{time_reached, ConnError};
 
-/// Active links the scheduler can hold. One on `small-ram` (two with
-/// `dual-link`), two by default, and four with `multi-link` for the official
-/// 1 peripheral + 3 central role mix.
-#[cfg(all(feature = "small-ram", not(feature = "dual-link")))]
-pub const MAX_LINKS: usize = 1;
-#[cfg(all(feature = "small-ram", feature = "dual-link"))]
-pub const MAX_LINKS: usize = 2;
-#[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
-pub const MAX_LINKS: usize = 4;
-#[cfg(all(not(feature = "small-ram"), not(feature = "multi-link")))]
-pub const MAX_LINKS: usize = 2;
+/// Shared slot count for scheduling, HCI routing and command storage.
+pub const MAX_LINKS: usize = if cfg!(single_link) {
+    1
+} else if cfg!(feature = "multi-link") {
+    4
+} else {
+    2
+};
+
 /// Time reserved before a Peripheral RX window or a Central first TX.
 pub const ARM_LEAD_US: u32 = 100;
 /// Tail kept free after an event before the next interval.

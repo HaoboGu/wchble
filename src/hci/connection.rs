@@ -19,23 +19,22 @@ pub const ACL_HOST_PACKET_LENGTH: usize =
     } else {
         ACL_DATA_PACKET_LENGTH
     };
-/// Per-link rings sized for a Host and Controller on a small MCU; every slot
-/// holds one HCI packet (`HCI_PACKET_CAPACITY` octets).
-#[cfg(feature = "small-ram")]
+/// Global Host ACL credits. Each bridge reserves this many TX slots.
+#[cfg(feature = "hci-compact")]
 pub const ACL_CREDITS: usize = 1;
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 pub const ACL_CREDITS: usize = 5;
 /// Scan reports share this queue with lifecycle events. Two slots stay
 /// reserved for Connection/Disconnection Complete.
-#[cfg(feature = "small-ram")]
+#[cfg(feature = "hci-compact")]
 pub(crate) const EVENT_CAPACITY: usize = 4;
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 pub(crate) const EVENT_CAPACITY: usize = 16;
 const LIFECYCLE_RESERVE: usize = 2;
-#[cfg(feature = "small-ram")]
-const RX_CAPACITY: usize = 1;
-#[cfg(not(feature = "small-ram"))]
-const RX_CAPACITY: usize = 5;
+#[cfg(feature = "hci-compact")]
+pub(super) const RX_CAPACITY: usize = 1;
+#[cfg(not(feature = "hci-compact"))]
+pub(super) const RX_CAPACITY: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectionInfo {
@@ -1298,7 +1297,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(single_link))]
     fn a_tx_tag_is_bound_to_its_slot_and_generation() {
         let _guard = serial();
         let mut a = ConnectionBridge::for_slot(0);
@@ -1319,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(single_link))]
     fn a_handle_published_by_another_slot_is_rejected() {
         let _guard = serial();
         let mut a = ConnectionBridge::for_slot(0);
@@ -1330,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(any(single_link, feature = "hci-compact")))]
     fn disconnect_clears_only_the_closing_link() {
         let _guard = serial();
         let mut a = ConnectionBridge::for_slot(0);
@@ -1371,7 +1370,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(single_link))]
     fn reconnect_allocates_a_fresh_generation() {
         let _guard = serial();
         let mut bridge = ConnectionBridge::for_slot(1);
@@ -1413,7 +1412,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn has_tx_acl_reports_only_packets_not_yet_in_flight() {
         let _guard = serial();
         let mut bridge = ConnectionBridge::for_slot(0);

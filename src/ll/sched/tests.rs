@@ -102,17 +102,17 @@ impl ScheduledLink for FakeLink {
     }
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn table() -> LinkTable<FakeLink, 2> {
     LinkTable::new(GUARD)
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn insert(table: &mut LinkTable<FakeLink, 2>, link: FakeLink) -> LinkId {
     table.insert(link).unwrap()
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn run(table: &mut LinkTable<FakeLink, 2>, now: u32, finish: u32) -> Ticket {
     match table.select(now, finish) {
         Decision::Run { ticket, .. } => ticket,
@@ -120,7 +120,7 @@ fn run(table: &mut LinkTable<FakeLink, 2>, now: u32, finish: u32) -> Ticket {
     }
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 fn begin_done(table: &mut LinkTable<FakeLink, 2>, ticket: Ticket, begin: u32, idle: u32) {
     table.begin(ticket, begin).unwrap();
     table
@@ -134,14 +134,14 @@ fn begin_done(table: &mut LinkTable<FakeLink, 2>, ticket: Ticket, begin: u32, id
         .unwrap();
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn empty_table_idles_to_finish() {
     let mut table = table();
     assert_eq!(table.select(0, 10_000), Decision::Idle { until_us: 10_000 });
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn insert_two_links_and_reject_a_third() {
     let mut table = table();
@@ -190,7 +190,7 @@ fn four_link_table_fills_and_arbitrates_by_priority() {
     }
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn new_in_place_leaves_an_empty_table() {
     use core::mem::MaybeUninit;
@@ -207,7 +207,7 @@ fn new_in_place_leaves_an_empty_table() {
     }
 }
 
-#[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
+#[cfg(all(not(single_link), feature = "multi-link"))]
 #[test]
 fn new_in_place_leaves_an_empty_four_slot_table() {
     use core::mem::MaybeUninit;
@@ -223,7 +223,7 @@ fn new_in_place_leaves_an_empty_four_slot_table() {
     }
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn select_waits_for_prepare_then_issues_one_ticket() {
     let mut table = table();
@@ -244,7 +244,7 @@ fn select_waits_for_prepare_then_issues_one_ticket() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn begin_and_duplicate_completion_are_one_shot() {
     let mut table = table();
@@ -283,7 +283,7 @@ fn begin_and_duplicate_completion_are_one_shot() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn begin_before_prepare_is_not_ready_and_at_latest_start_expires() {
     let mut table = table();
@@ -300,7 +300,7 @@ fn begin_before_prepare_is_not_ready_and_at_latest_start_expires() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn establishment_and_supervision_expiry_close_once() {
     let mut table = table();
@@ -336,7 +336,7 @@ fn establishment_and_supervision_expiry_close_once() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_late_link_advances_exactly_one_event_per_poll() {
     let mut table = table();
@@ -359,7 +359,7 @@ fn a_late_link_advances_exactly_one_event_per_poll() {
     assert_eq!(table.link(id).unwrap().advances, 1);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn two_late_links_take_two_polls() {
     let mut table = table();
@@ -378,7 +378,7 @@ fn two_late_links_take_two_polls() {
     assert_eq!(table.link(second).unwrap().advances, 1);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_skipped_after_another_run_is_reported_as_conflict() {
     let mut table = table();
@@ -396,7 +396,7 @@ fn a_skipped_after_another_run_is_reported_as_conflict() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_reservation_that_does_not_fit_is_skipped() {
     let mut table = table();
@@ -414,7 +414,7 @@ fn a_reservation_that_does_not_fit_is_skipped() {
     assert_eq!(table.link(id).unwrap().advances, 1);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn an_overrun_is_recorded_and_releases_the_ticket() {
     let mut table = table();
@@ -438,7 +438,7 @@ fn an_overrun_is_recorded_and_releases_the_ticket() {
     assert_eq!(table.overruns(), 1);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn unconfirmed_stop_faults_all_dispatch_until_recovery() {
     let mut table = table();
@@ -471,7 +471,7 @@ fn unconfirmed_stop_faults_all_dispatch_until_recovery() {
     assert_eq!(first.generation(), 1);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn recovery_requires_a_fault() {
     let mut table = table();
@@ -481,7 +481,7 @@ fn recovery_requires_a_fault() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn in_flight_link_cannot_be_removed_or_reset() {
     let mut table = table();
@@ -502,7 +502,7 @@ fn in_flight_link_cannot_be_removed_or_reset() {
     assert!(table.remove(id).is_ok());
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn cancel_releases_a_reserved_ticket_without_consuming_an_event() {
     let mut table = table();
@@ -521,7 +521,7 @@ fn cancel_releases_a_reserved_ticket_without_consuming_an_event() {
     assert_eq!(issued, window(1_000, 2_000, 3_000, 50_000));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn same_prepare_priority_wins_then_equal_priority_rotates() {
     let mut table = table();
@@ -557,7 +557,7 @@ fn same_prepare_priority_wins_then_equal_priority_rotates() {
     assert_eq!(run(&mut table, 1_510, 100_000).id(), second);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn ordering_is_wrap_safe_near_u32_max() {
     let now = u32::MAX - 100;
@@ -570,7 +570,7 @@ fn ordering_is_wrap_safe_near_u32_max() {
     assert_eq!(second.slot(), 1);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn an_invalid_window_closes_only_that_link() {
     let mut table = table();
@@ -588,7 +588,7 @@ fn an_invalid_window_closes_only_that_link() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn an_advance_error_closes_the_link() {
     let mut table = table();
@@ -606,7 +606,7 @@ fn an_advance_error_closes_the_link() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn an_advance_without_progress_closes_the_link() {
     let mut table = table();
@@ -624,7 +624,7 @@ fn an_advance_without_progress_closes_the_link() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn an_advance_error_after_a_served_event_is_reported_once() {
     let mut table = table();
@@ -670,7 +670,7 @@ fn background(start: u32, end: u32, exit: u32) -> BackgroundWindow {
     }
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn background_runs_only_before_the_next_link_prepare() {
     let mut table = table();
@@ -698,7 +698,7 @@ fn background_runs_only_before_the_next_link_prepare() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn background_that_overlaps_a_link_is_deferred() {
     let mut table = table();
@@ -712,7 +712,7 @@ fn background_that_overlaps_a_link_is_deferred() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_missed_background_fragment_is_reported_and_removed() {
     let mut table = table();
@@ -729,7 +729,7 @@ fn a_missed_background_fragment_is_reported_and_removed() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_link_skip_leaves_an_admitted_background_reservation_in_place() {
     // X2a-3 review F1: Skipped is a link event, not background expiry. The
@@ -756,7 +756,7 @@ fn a_link_skip_leaves_an_admitted_background_reservation_in_place() {
     assert_eq!(ticket.id(), work);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn background_begin_rechecks_the_gap_against_a_new_link() {
     let mut table = table();
@@ -773,7 +773,7 @@ fn background_begin_rechecks_the_gap_against_a_new_link() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn background_does_not_advance_link_events() {
     let mut table = table();
@@ -797,7 +797,7 @@ fn background_does_not_advance_link_events() {
     assert_eq!(table.link(link).unwrap().advances, 0);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn ext_adv_dynamic_round_spans_admit_or_defer_against_a_link() {
     // X2a §6: span = 600 µs offset + AUX air, dynamic in data length and
@@ -1135,7 +1135,7 @@ fn csa2_skip_trajectory_is_wrap_safe() {
     }
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn switched_links_wait_for_release_plus_guard() {
     let mut table = table();
@@ -1154,7 +1154,7 @@ fn switched_links_wait_for_release_plus_guard() {
     assert_eq!(run(&mut table, 2_510, 100_000).id(), second);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_committed_reservation_skips_an_overlapping_window() {
     let mut table = table();
@@ -1174,7 +1174,7 @@ fn a_committed_reservation_skips_an_overlapping_window() {
     assert_eq!(table.link(second).unwrap().advances, 1);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_link_can_still_run_before_the_other_reservation_is_committed() {
     let mut table = table();
@@ -1187,7 +1187,7 @@ fn a_link_can_still_run_before_the_other_reservation_is_committed() {
     assert_eq!(run(&mut table, 150, 100_000).id(), second);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn stale_ticket_is_rejected_after_the_window_moved() {
     let mut table = table();
@@ -1201,7 +1201,7 @@ fn stale_ticket_is_rejected_after_the_window_moved() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn removing_a_link_reuses_its_slot_without_touching_the_other() {
     let mut table = table();
@@ -1227,7 +1227,7 @@ fn removing_a_link_reuses_its_slot_without_touching_the_other() {
     assert_eq!(table.begin(ticket, 1_500), Err(BeginError::StaleTicket));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn only_the_high_slot_can_remain_active() {
     let mut table = table();
@@ -1240,7 +1240,7 @@ fn only_the_high_slot_can_remain_active() {
     assert_eq!(ticket.id(), second);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn generation_exhaustion_is_rejected() {
     let mut table = table();
@@ -1302,7 +1302,7 @@ impl ScheduledLink for RoleLink {
     }
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn central_and_peripheral_windows_are_ordered_by_prepare_point() {
     let peripheral = PeripheralAdapter {
@@ -1365,7 +1365,7 @@ fn widening_moves_the_rx_prepare_point_per_event() {
     assert_eq!(dle.validate(dle.prepare_us), Ok(()));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn begin_rejects_a_window_that_shrank_under_the_same_event() {
     let mut table = table();
@@ -1386,7 +1386,7 @@ fn begin_rejects_a_window_that_shrank_under_the_same_event() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn begin_rejects_a_service_budget_that_no_longer_fits() {
     let mut table = table();
@@ -1396,7 +1396,7 @@ fn begin_rejects_a_service_budget_that_no_longer_fits() {
     assert_eq!(table.begin(ticket, 1_600), Err(BeginError::Expired));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn begin_rejects_an_expiry_that_arrived_while_reserved() {
     let mut table = table();
@@ -1410,7 +1410,7 @@ fn begin_rejects_an_expiry_that_arrived_while_reserved() {
     assert_eq!(table.begin(ticket, 1_500), Err(BeginError::Expired));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn next_run_exhaustion_stops_dispatch_but_not_closing() {
     let mut table = table();
@@ -1431,7 +1431,7 @@ fn next_run_exhaustion_stops_dispatch_but_not_closing() {
     assert_eq!(table.select(1_000, 100_000), Decision::Exhausted);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn missed_settles_one_event_and_moves_to_the_next() {
     let mut table = table();
@@ -1451,7 +1451,7 @@ fn missed_settles_one_event_and_moves_to_the_next() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn done_without_a_consumed_event_can_retry_the_same_window() {
     let mut table = table();
@@ -1476,7 +1476,7 @@ fn done_without_a_consumed_event_can_retry_the_same_window() {
     assert_eq!(retry.event(), 0);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn background_waits_for_the_link_release_guard() {
     let mut table = table();
@@ -1508,7 +1508,7 @@ fn background_waits_for_the_link_release_guard() {
     assert_eq!(table.begin_background(ticket, 1_510), Ok(()));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn background_release_gates_the_next_link() {
     let mut table = table();
@@ -1536,7 +1536,7 @@ fn background_release_gates_the_next_link() {
     assert_eq!(run(&mut table, 2_010, 100_000).id(), id);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn recovery_release_gates_the_first_dispatch() {
     let mut table = table();
@@ -1557,7 +1557,7 @@ fn recovery_release_gates_the_first_dispatch() {
     assert_eq!(run(&mut table, 3_010, 100_000).id(), second);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn simultaneous_expiries_close_one_per_poll() {
     let mut table = table();
@@ -1583,7 +1583,7 @@ fn simultaneous_expiries_close_one_per_poll() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_persistently_late_link_closes_at_its_deadline() {
     let mut table = table();
@@ -1650,7 +1650,7 @@ fn n1_central_adapter_can_run_and_complete() {
     ));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn peripheral_and_central_both_serve_in_sequence() {
     let peripheral = RoleLink::Peripheral(PeripheralAdapter {
@@ -1873,7 +1873,7 @@ fn pending_update_does_not_outlive_the_old_deadline() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn begin_rejects_a_narrower_deadline_before_it_arrives() {
     let mut table = table();
@@ -1886,7 +1886,7 @@ fn begin_rejects_a_narrower_deadline_before_it_arrives() {
     assert_eq!(table.begin(ticket, 1_100), Err(BeginError::Expired));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn begin_rejects_a_narrower_reservation_before_it_arrives() {
     let mut table = table();
@@ -1896,7 +1896,7 @@ fn begin_rejects_a_narrower_reservation_before_it_arrives() {
     assert_eq!(table.begin(ticket, 1_100), Err(BeginError::Expired));
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn reset_keeps_the_recovery_gate() {
     let mut table = table();
@@ -1916,7 +1916,7 @@ fn reset_keeps_the_recovery_gate() {
     assert_eq!(run(&mut table, 3_010, 100_000).id(), id);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn reset_keeps_the_background_gate() {
     let mut table = table();
@@ -1945,7 +1945,7 @@ fn reset_keeps_the_background_gate() {
     assert_eq!(run(&mut table, 2_010, 100_000).id(), id);
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn background_span_beyond_half_range_is_rejected() {
     let mut table = table();
@@ -1964,7 +1964,7 @@ fn background_span_beyond_half_range_is_rejected() {
     );
 }
 
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(single_link))]
 #[test]
 fn a_conflict_starved_link_closes_once_while_the_other_serves() {
     let mut table = table();

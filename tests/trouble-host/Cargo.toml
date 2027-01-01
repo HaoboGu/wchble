@@ -6,6 +6,13 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+compact-peripheral = [
+    "wchble/single-link",
+    "wchble/hci-compact",
+    "trouble-host/default-packet-pool-size-8",
+]
+
 [dependencies]
 wchble = { path = "../..", features = ["ch585", "controller"] }
 # Same local Trouble revision and Host feature set as ch585-trouble-gatt.

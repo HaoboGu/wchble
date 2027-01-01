@@ -7,7 +7,7 @@
 mod beacon;
 #[cfg(test)]
 mod disconnect;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "compact-peripheral")))]
 mod dual;
 #[cfg(test)]
 #[path = "../../../examples/ch585-trouble-gatt/src/host.rs"]
