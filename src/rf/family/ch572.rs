@@ -123,7 +123,7 @@ impl Default for Ch572Radio {
 use self::{BB_BASE as B, LLE_BASE as L, RFEND_BASE as R};
 use super::tables::apply_stores;
 use crate::rf::regs::{lle_irq, read, write, write_u16};
-use crate::rf::RfEvent;
+use crate::rf::{Response, RfEvent};
 
 unsafe fn update(base: usize, off: usize, clear: u32, set: u32) {
     write(base, off, (read(base, off) & !clear) | set);
@@ -434,17 +434,64 @@ const FRAME_BYTES: usize = 257;
 /// Aligned PDU including its two-byte header, without the DMA trailer.
 #[repr(align(4))]
 pub struct AirFrame(pub [u8; FRAME_BYTES]);
-/// One DMA slot per event. Keep its address fixed until the radio is idle.
+/// Input to the time-critical reply callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Received<'a> {
+    /// A CRC-valid PDU, including its two-byte header.
+    Valid(&'a [u8]),
+    /// First bad CRC on a data channel. Only the length is useful for timing.
+    /// Retransmit the outstanding PDU or send an empty one. Do not accept
+    /// payload, advance SN/NESN or dequeue new data from the Host.
+    CrcError { air_len: u8 },
+}
+
+/// A completed receive and the independent outcome of its optional reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExchangeResult {
+    /// Bytes copied to the caller, including the header. Zero for a bad CRC.
+    pub rx_len: usize,
+    /// None if no reply was armed. Completion does not imply a peer ACK.
+    pub response: Option<Response>,
+}
+
+/// One RX and one aligned reply slot per event. Keep both fixed until idle.
 #[repr(C, align(4))]
 pub struct Exchange {
     dma: [u8; 268],
+    reply: AirFrame,
     listening: bool,
+    crc: CrcHistory,
 }
 impl Default for Exchange {
     fn default() -> Self {
         Self {
             dma: [0; 268],
+            reply: AirFrame::default(),
             listening: false,
+            crc: CrcHistory::default(),
+        }
+    }
+}
+#[derive(Default)]
+struct CrcHistory {
+    previous_bad_crc: bool,
+}
+impl CrcHistory {
+    // Core Vol 6, Part B §§4.5.1 and 4.5.6. The slot lives for one event.
+    fn received<'a>(
+        &mut self,
+        advertising: bool,
+        crc_ok: bool,
+        pdu: &'a [u8],
+    ) -> Option<Received<'a>> {
+        if crc_ok {
+            self.previous_bad_crc = false;
+            Some(Received::Valid(pdu))
+        } else if advertising || self.previous_bad_crc {
+            None
+        } else {
+            self.previous_bad_crc = true;
+            Some(Received::CrcError { air_len: pdu[1] })
         }
     }
 }
@@ -502,57 +549,48 @@ impl Ch572Radio {
         if self.phy_tx != self.phy_rx {
             Self::rate(self.phy_tx);
         }
-        write(L, 120, frame.as_ptr() as u32);
+        // Publish stores to the frame even when the reply address was preloaded.
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+        if !prearmed {
+            write(L, 120, frame.as_ptr() as u32);
+        }
         write(L, 100, 2 * tx_timeout(self.phy_tx, frame[1]));
         if !prearmed {
             update(B, 0, 0, 1 << 24);
             update(B, 52, 3, 0);
         }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
     }
-    unsafe fn wait_irq(clock: &impl InstantUs, mask: u32, us: u32) -> u32 {
-        let start = clock.now_us();
-        loop {
-            // Sample the LLE flag frequently without doing clock conversion
-            // between each pair of MMIO accesses.
-            for _ in 0..8 {
-                let flags = read(L, 8);
-                if flags & mask != 0 {
-                    return flags;
-                }
-            }
-            if clock.now_us().wrapping_sub(start) > us {
-                return read(L, 8);
-            }
-        }
-    }
+
     /// Exchange a PDU within a receive window measured in microseconds.
     /// Pass an advertising PDU in `tx` to transmit first, or `None` to listen
-    /// on a data channel. The callback receives CRC-valid PDUs and their
-    /// receive completion times. The returned length includes the two-byte header.
-    /// Check `crc_ok()` before processing the frame in `rx`.
-    ///
-    /// TX triggers RX through LLE bit 0. RX triggers the reply only when the
-    /// baseband has been released by tx_ready before the inter-frame deadline.
+    /// on a data channel. The callback receives the CRC outcome and RX completion
+    /// time. Write the reply directly into the supplied aligned slot and return
+    /// its size including the header, or return `None` to cancel transmission.
+    /// Bad advertising requests and the second consecutive bad data PDU
+    /// end the exchange silently. A first bad data PDU requires an LL reply.
+    /// A missing reply completion flag leaves the received PDU available and
+    /// ends the event with `Some(Response::Unconfirmed)`.
     ///
     /// # Safety
     /// Caller must exclusively own the initialized RF engine. DMA buffers must
     /// reside in accessible SRAM. The reply runs within the 150 us interframe
     /// gap and must finish before hardware starts fetching the response.
+    /// Data-channel TX is armed before invoking the callback. Do not block,
+    /// retain the reply slice or write fewer bytes than the returned length.
     /// Start each event with a zeroed `Exchange::default()` and set the channel
     /// before calling. While `listening()` is true, keep the slot pinned and
     /// continue with `tx = None` on the same channel or shut the radio before
     /// releasing the slot. Discard the slot when the event ends.
     #[inline(never)]
-    pub unsafe fn exchange<'a>(
+    pub unsafe fn exchange(
         &mut self,
         clock: &impl InstantUs,
         event: &mut Exchange,
         tx: Option<&[u8]>,
         rx: &mut AirFrame,
         window: u32,
-        reply: impl FnOnce(&[u8], u32) -> Option<&'a [u8]>,
-    ) -> Result<usize> {
+        reply: impl FnOnce(Received<'_>, u32, &mut [u8]) -> Option<usize>,
+    ) -> Result<ExchangeResult> {
         if !cfg!(target_arch = "riscv32")
             || !matches!(self.phy_tx, PhyMode::Rate1m | PhyMode::Rate2m)
             || !matches!(self.phy_rx, PhyMode::Rate1m | PhyMode::Rate2m)
@@ -583,7 +621,7 @@ impl Ch572Radio {
             if let Some(frame) = tx {
                 self.tx_ready(frame, false);
                 write(L, 0, 2);
-                let flags = Self::wait_irq(clock, 8, 800);
+                let flags = wait_irq(clock, 8, 800, || read(L, 8));
                 if flags & 8 == 0 {
                     self.shut();
                     self.isr.last_status = flags;
@@ -626,80 +664,124 @@ impl Ch572Radio {
         self.isr.rx_crc_ok = status & 127 == 1;
         self.isr.last_rx_len = (len - 2) as u8;
 
-        if len > rx.0.len() {
+        let crc_ok = self.isr.rx_crc_ok;
+        if crc_ok && len > rx.0.len() {
             self.shut();
             return Err(Error::InvalidState);
         }
-        if self.isr.rx_crc_ok {
-            // Mask interrupts only until the response header is committed.
-            let armed = critical_section::with(|_| {
-                if tx.is_none() {
-                    write(L, 8, 0xf);
-                    // Pre-arm the data-channel turnaround before preparing SN/NESN.
-                    // Reinitializing mode here loses the peer's receive window.
-
+        let advertising = tx.is_some();
+        let armed = if let Some(packet) = event.crc.received(advertising, crc_ok, &event.dma[..len])
+        {
+            critical_section::with(|_| {
+                let response = &mut event.reply.0;
+                write(L, 8, 0xf);
+                if !advertising {
+                    // Invalidate the old length and install the current slot
+                    // before either turnaround write. The callback fills this
+                    // same buffer, so no pointer change races the TX trigger.
+                    response[..2].fill(0);
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+                    write(L, 120, response.as_ptr() as u32);
+                    // The CH572 requires early data-channel turnaround. Cancel
+                    // inside this critical section if the LL declines to reply.
                     update(B, 0, 0, 1 << 24);
                     update(B, 52, 3, 0);
                 }
-                if let Some(response) = reply(&buf[..len], time) {
-                    let n = response.len();
-                    if n < 2
-                        || n != usize::from(response[1]) + 2
-                        || response.as_ptr().align_offset(4) != 0
-                    {
-                        self.shut();
-                        return Err(Error::InvalidState);
-                    }
-                    if tx.is_some() {
-                        write(L, 8, 0xf);
-                    }
-
-                    self.tx_ready(response, tx.is_none());
-                    Ok(Some((n, tx.is_none() && (buf[0] | response[0]) & 16 != 0)))
-                } else {
-                    Ok(None)
-                }
-            });
-            if let Some((n, more)) = armed? {
-                // Retain the received packet before the next auto-RX can
-                // reuse DMA storage, after committing the time-critical TX.
-                rx.0[..len].copy_from_slice(&buf[..len]);
-                if more {
-                    // The slot was zeroed at event start. Only the received
-                    // header, payload and four-byte DMA trailer changed.
-                    buf[..len + 4].fill(0);
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
-                }
-                // Data RX -> TX completes on bit 0, advertising TX -> RX on bit 3.
-                let flags = Self::wait_irq(
-                    clock,
-                    if tx.is_none() { 1 } else { 8 | 2 },
-                    500 + 8 * n as u32,
-                );
-                self.isr.last_status = flags;
-                if more && flags & 1 != 0 {
-                    write(L, 8, 0xf);
-                    update(B, 52, 3, 1);
-                    if self.phy_tx != self.phy_rx {
-                        Self::rate(self.phy_rx);
-                    }
-                    write(L, 124, buf.as_mut_ptr() as u32);
-                    mode(344);
-                    // Polling does not have the BB header IRQ that extends
-                    // the preamble timeout. Cover the longest complete packet.
-                    write(L, 100, 2 * window);
-                    write(L, 0, 1);
-                    event.listening = true;
-                } else {
+                let Some(n) = reply(packet, time, response) else {
+                    self.isr.last_status = read(L, 8);
                     self.shut();
+                    return Ok(None);
+                };
+                if n > response.len() || n != usize::from(response[1]) + 2 {
+                    self.shut();
+                    return Err(Error::InvalidState);
                 }
-                return Ok(len);
-            }
+                self.tx_ready(response, !advertising);
+                // A corrupt MD bit cannot decide whether to listen again.
+                let more = !advertising
+                    && match packet {
+                        Received::CrcError { .. } => true,
+                        Received::Valid(pdu) => (pdu[0] | response[0]) & 16 != 0,
+                    };
+                Ok(Some((n, more)))
+            })?
+        } else {
+            self.isr.last_status = read(L, 8);
+            self.shut();
+            None
+        };
+
+        let mut result = ExchangeResult {
+            rx_len: if crc_ok { len } else { 0 },
+            response: None,
+        };
+        if crc_ok {
+            rx.0[..len].copy_from_slice(&event.dma[..len]);
         }
-        self.isr.last_status = read(L, 8);
-        self.shut();
-        rx.0[..len].copy_from_slice(&buf[..len]);
-        Ok(len)
+        let Some((n, more)) = armed else {
+            return Ok(result);
+        };
+        if more {
+            event.dma[..len + 4].fill(0);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+        }
+        self.isr.last_status = result.wait_for_reply(clock, advertising, n, || read(L, 8));
+        if more && result.response == Some(Response::Completed) {
+            write(L, 8, 0xf);
+            update(B, 52, 3, 1);
+            if self.phy_tx != self.phy_rx {
+                Self::rate(self.phy_rx);
+            }
+            write(L, 124, event.dma.as_mut_ptr() as u32);
+            mode(344);
+            write(L, 100, 2 * window);
+            write(L, 0, 1);
+            event.listening = true;
+        } else {
+            self.shut();
+        }
+        Ok(result)
+    }
+}
+
+impl ExchangeResult {
+    fn wait_for_reply(
+        &mut self,
+        clock: &impl InstantUs,
+        advertising: bool,
+        n: usize,
+        read_flags: impl FnMut() -> u32,
+    ) -> u32 {
+        let mask = if advertising { 8 | TX_DONE } else { 1 };
+        let flags = wait_irq(clock, mask, 500 + 8 * n as u32, read_flags);
+        self.response = Some(if flags & mask != 0 {
+            Response::Completed
+        } else {
+            Response::Unconfirmed
+        });
+        flags
+    }
+}
+
+fn wait_irq(
+    clock: &impl InstantUs,
+    mask: u32,
+    us: u32,
+    mut read_flags: impl FnMut() -> u32,
+) -> u32 {
+    let start = clock.now_us();
+    loop {
+        // Poll in batches to keep clock conversion off the hot path.
+        let mut flags = read_flags();
+        for _ in 1..8 {
+            if flags & mask != 0 {
+                return flags;
+            }
+            flags = read_flags();
+        }
+        if flags & mask != 0 || clock.now_us().wrapping_sub(start) >= us {
+            return flags;
+        }
     }
 }
 
@@ -709,5 +791,101 @@ fn tx_timeout(phy: PhyMode, len: u8) -> u32 {
         202 + 4 * (u32::from(len) + 4)
     } else {
         238 + 8 * (u32::from(len) + 4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn first_data_crc_error_allows_a_reply_without_exposing_the_header() {
+        let mut event = CrcHistory::default();
+
+        assert_eq!(
+            event.received(false, false, &[0xff, 1, 0xab]),
+            Some(Received::CrcError { air_len: 1 })
+        );
+    }
+
+    #[test]
+    fn second_consecutive_failure_is_silent_and_the_next_event_starts_fresh() {
+        let mut event = CrcHistory::default();
+        assert!(event.received(false, false, &[1, 0]).is_some());
+        assert_eq!(event.received(false, false, &[1, 0]), None);
+        assert!(CrcHistory::default()
+            .received(false, false, &[1, 0])
+            .is_some());
+    }
+
+    #[test]
+    fn valid_data_breaks_the_crc_error_streak() {
+        let mut event = CrcHistory::default();
+        assert!(event.received(false, false, &[1, 0]).is_some());
+
+        assert_eq!(
+            event.received(false, true, &[0x11, 0]),
+            Some(Received::Valid(&[0x11, 0]))
+        );
+        assert_eq!(
+            event.received(false, false, &[1, 0]),
+            Some(Received::CrcError { air_len: 0 })
+        );
+    }
+
+    #[test]
+    fn corrupt_advertising_request_never_reaches_the_callback() {
+        assert_eq!(CrcHistory::default().received(true, false, &[1, 0]), None);
+    }
+
+    struct Clock(Cell<u32>);
+    impl InstantUs for Clock {
+        fn now_us(&self) -> u32 {
+            let now = self.0.get();
+            self.0.set(now.wrapping_add(1));
+            now
+        }
+        fn delay_us(&self, _: u32) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn missing_reply_flag_preserves_rx_and_times_out_across_clock_wrap() {
+        for pending in [0, TX_DONE] {
+            let start = u32::MAX - 100;
+            let clock = Clock(Cell::new(start));
+            let mut result = ExchangeResult {
+                rx_len: 2,
+                response: None,
+            };
+            // The standalone TX bit cannot confirm data-channel turnaround.
+            let status = result.wait_for_reply(&clock, false, 2, || pending);
+            assert!(clock.0.get().wrapping_sub(start) >= 516);
+            assert_eq!(status, pending);
+            assert_eq!(result.rx_len, 2);
+            assert_eq!(result.response, Some(Response::Unconfirmed));
+        }
+    }
+
+    #[test]
+    fn completion_requires_the_irq_for_the_selected_turnaround() {
+        for (advertising, flag) in [(false, 1), (true, 8), (true, TX_DONE)] {
+            let mut result = ExchangeResult {
+                rx_len: 2,
+                response: None,
+            };
+            let clock = Clock(Cell::new(0));
+            result.wait_for_reply(&clock, advertising, 2, || {
+                if clock.0.get() > 1 {
+                    flag
+                } else {
+                    0
+                }
+            });
+            assert_eq!(result.response, Some(Response::Completed));
+            assert_eq!(result.rx_len, 2);
+        }
     }
 }
