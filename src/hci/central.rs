@@ -66,6 +66,7 @@ struct RunnerState<const N: usize> {
     /// Pending scan cooldown `(target_us, max_delay_us)`; `None` means ready.
     next_scan: Option<(u32, u32)>,
     scan_window_elapsed_us: u32,
+    scan_generation: u32,
     /// Set after a scan fragment completes; cleared once `IdleHook::on_idle`
     /// receives a slot at least [`SCAN_IDLE_US`] wide so `FutureIdle` cannot
     /// be starved when a tight link interval repeatedly cuts scan gaps short.
@@ -74,6 +75,9 @@ struct RunnerState<const N: usize> {
     /// `IdleHook::after_close` work (such as `BondIdleHook::after_close` ->
     /// `flush(None)`) is deferred until no links remain.
     pending_after_close: bool,
+    /// Set when `LinkExtras::after_close` was deferred while other links
+    /// remained active, so unbounded close work in `extras` waits until empty.
+    pending_extras_after_close: bool,
     stop_unconfirmed: bool,
     /// Link whose retirement must finish once `recover_quiescent` confirms idle:
     /// `(id, explicit_reason)`. `None` derives `0x3e` (establishing) or `0x1f`
@@ -91,8 +95,10 @@ impl<const N: usize> RunnerState<N> {
             scan_ch: 0,
             next_scan: None,
             scan_window_elapsed_us: 0,
+            scan_generation: 0,
             need_host_idle: false,
             pending_after_close: false,
+            pending_extras_after_close: false,
             stop_unconfirmed: false,
             pending_retire: None,
         }
@@ -376,6 +382,7 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
             });
             close_slot(soft, &mut state.slots, slot, reason);
             state.pending_after_close = true;
+            state.pending_extras_after_close = true;
             state.scan_window_elapsed_us = 0;
             state.need_host_idle = false;
         }
@@ -447,13 +454,28 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
 
             let resetting = soft.reset_pending();
 
-            if state.pending_after_close && links.is_empty() && !resetting {
-                state.pending_after_close = false;
-                idle.after_close(soft);
+            if links.is_empty() && !resetting {
+                if state.pending_extras_after_close {
+                    state.pending_extras_after_close = false;
+                    extras.after_close(soft);
+                }
+                if state.pending_after_close {
+                    state.pending_after_close = false;
+                    idle.after_close(soft);
+                }
             }
 
             match soft.pending_connect() {
-                None => state.initiator = None,
+                None => {
+                    if state.initiator.take().is_some() {
+                        state.scan_window_elapsed_us = 0;
+                        state.next_scan = None;
+                        state.need_host_idle = false;
+                        if let Some((id, _)) = state.bg_work.take() {
+                            let _ = links.remove_background(id);
+                        }
+                    }
+                }
                 Some(request) => {
                     let generation = soft.pending_connect_generation();
                     if state
@@ -494,6 +516,18 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
             }
 
             let can_connect = !resetting && state.initiator.is_some() && links.len() < N;
+            let scan_gen = soft.scan_enable_generation();
+            if scan_gen != state.scan_generation {
+                state.scan_generation = scan_gen;
+                if !can_connect {
+                    state.scan_window_elapsed_us = 0;
+                    state.next_scan = None;
+                    state.need_host_idle = false;
+                    if let Some((id, _)) = state.bg_work.take() {
+                        let _ = links.remove_background(id);
+                    }
+                }
+            }
             let want_scan = !resetting && (soft.scan_state().enabled || can_connect);
             let (hci_interval_us, hci_window_us) = match state.initiator.as_ref() {
                 Some(init) if can_connect => (
@@ -613,17 +647,18 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                         continue;
                     }
                     let slot = ticket.id().slot();
-                    let (control, served, idle_at, idle_gap) = step_central_link(
-                        links.link_mut(ticket.id()).expect("dispatched link"),
-                        slot,
-                        soft,
-                        extras,
-                        radio,
-                        clock,
-                        &mut res.rx,
-                        &mut res.tx,
-                        ticket.hard_end_us(),
-                    );
+                    let (control, served, idle_at, idle_gap, extras_after_close) =
+                        step_central_link(
+                            links.link_mut(ticket.id()).expect("dispatched link"),
+                            slot,
+                            soft,
+                            extras,
+                            radio,
+                            clock,
+                            &mut res.rx,
+                            &mut res.tx,
+                            ticket.hard_end_us(),
+                        );
                     let outcome = EventOutcome::Done {
                         consumed_event: served,
                         idle_at_us: idle_at,
@@ -658,9 +693,14 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                             let _ = links.discard(ticket.id());
                             close_slot(soft, &mut state.slots, slot, reason);
                             if links.is_empty() {
+                                if extras_after_close || state.pending_extras_after_close {
+                                    state.pending_extras_after_close = false;
+                                    extras.after_close(soft);
+                                }
                                 state.pending_after_close = false;
                                 idle.after_close(soft);
                             } else {
+                                state.pending_extras_after_close |= extras_after_close;
                                 state.pending_after_close = true;
                             }
                             state.scan_window_elapsed_us = 0;
@@ -783,9 +823,12 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                     let _ = links.discard(id);
                     close_slot(soft, &mut state.slots, id.slot(), reason);
                     if links.is_empty() {
+                        state.pending_extras_after_close = false;
+                        extras.after_close(soft);
                         state.pending_after_close = false;
                         idle.after_close(soft);
                     } else {
+                        state.pending_extras_after_close = true;
                         state.pending_after_close = true;
                     }
                     state.scan_window_elapsed_us = 0;
@@ -932,7 +975,7 @@ fn step_central_link<A, R, C, E>(
     rx: &mut DmaBuf<RX_DMA_MIN>,
     tx: &mut DmaBuf<MAX_PDU>,
     hard_end_us: u32,
-) -> (Control, bool, u32, Option<(u32, u32)>)
+) -> (Control, bool, u32, Option<(u32, u32)>, bool)
 where
     A: AesFromKey,
     R: LinkRadio,
@@ -940,12 +983,14 @@ where
     E: LinkExtras<Aes = A>,
 {
     let idle_until = Cell::new(None);
+    let after_close_called = Cell::new(false);
     let mut host = RunnerHost::for_slot(
         slot,
         soft,
         RunnerExtras {
             inner: extras,
             idle_until: &idle_until,
+            after_close_deferred: Some(&after_close_called),
         },
     );
     // SAFETY: `rx` and `tx` live in `CentralResources`; any `StopTimeout` halts
@@ -956,6 +1001,7 @@ where
         link.take_event_served(),
         clock.now_us(),
         idle_until.get(),
+        after_close_called.get(),
     )
 }
 
@@ -1030,6 +1076,7 @@ fn reset_all<A: AesFromKey, R: LinkRadio, C: InstantUs, const N: usize>(
     state.next_scan = None;
     state.need_host_idle = false;
     state.pending_after_close = false;
+    state.pending_extras_after_close = false;
     state.pending_retire = None;
     soft.clear_pending_connect();
     soft.clear_links_establishing();
@@ -1272,6 +1319,7 @@ where
             RunnerExtras {
                 inner: extras,
                 idle_until: &idle_until,
+                after_close_deferred: None,
             },
         );
         let mut arm_times = [0; 2];
@@ -3078,7 +3126,7 @@ mod tests {
         struct CloseHook {
             clock: FakeClock,
             handles: Vec<u16>,
-            disconnects: Vec<u16>,
+            disconnects: Vec<(u16, u8)>,
             second_issued: bool,
             disc0_issued: bool,
             disc1_issued: bool,
@@ -3109,7 +3157,7 @@ mod tests {
                         }
                     } else if b[0] == 0x05 {
                         let h = u16::from_le_bytes([b[3], b[4]]);
-                        self.disconnects.push(h);
+                        self.disconnects.push((h, b[5]));
                         if self.disconnects.len() == 1 && !self.disc1_issued {
                             self.disc1_issued = true;
                             let mut p = [0u8; 3];
@@ -3147,16 +3195,34 @@ mod tests {
         let stops = Rc::new(Cell::new(0));
         let mut radio = FakeRadio::new(&clock, stops);
         radio.set_primed(true);
-        // Link 0 establishes, Link 1 establishes, then empty ACK frames let
-        // both links complete LL_TERMINATE_IND cleanly one after another.
+        // Event 0 on each link establishes (`0x05` ACKs SN=0), event 1 sends
+        // the automatic LL_FEATURE_REQ (`0x09` ACKs SN=1), and event 2 sends
+        // each link's local LL_TERMINATE_IND (`0x05` ACKs SN=0) so both close
+        // via `central::close` -> `Control::Closed(0x16)` (exercising
+        // `RunnerExtras::after_close` deferral while Link 1 is still active).
         radio.push(FakeRadio::frame(adv_ind(PEER_A, true)));
-        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+        radio.push(FakeRadio::frame(vec![0x05, 0x00]));
         radio.push(FakeRadio::frame(adv_ind(PEER_B, false)));
-        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
-        // Subsequent events carry toggling NESN/SN ACKs (or peer terminate ACKs)
-        // — using supervision timeout on disconnect or ACK replies.
-        for _ in 0..8 {
-            radio.push(FakeRadio::frame(vec![0x0d, 0x00]));
+        radio.push(FakeRadio::frame(vec![0x05, 0x00]));
+        radio.push(FakeRadio::frame(vec![0x09, 0x00]));
+        radio.push(FakeRadio::frame(vec![0x09, 0x00]));
+        radio.push(FakeRadio::frame(vec![0x05, 0x00]));
+        radio.push(FakeRadio::frame(vec![0x05, 0x00]));
+
+        #[derive(Default)]
+        struct CloseExtras {
+            after_close_calls: usize,
+            after_close_while_connected: usize,
+        }
+        impl LinkExtras for CloseExtras {
+            type Aes = crate::crypto::Aes128;
+
+            fn after_close(&mut self, soft: &mut SoftRunner) {
+                self.after_close_calls += 1;
+                if soft.any_link_connected() {
+                    self.after_close_while_connected += 1;
+                }
+            }
         }
 
         let mut hook = CloseHook {
@@ -3169,25 +3235,118 @@ mod tests {
             after_close_calls: 0,
             after_close_while_connected: 0,
         };
+        let mut extras = CloseExtras::default();
         let outcome = unsafe {
             runner.run(
                 &mut radio,
                 &clock,
                 &mut hook,
-                &mut NoopExtras::default(),
+                &mut extras,
                 CentralConfig::new(FEATURES).with_duration_us(1_000_000),
             )
         };
         assert_eq!(outcome, CentralOutcome::BudgetElapsed);
         assert_eq!(hook.handles.len(), 2);
-        assert_eq!(hook.disconnects.len(), 2);
+        assert_eq!(
+            hook.disconnects,
+            vec![(hook.handles[0], 0x16), (hook.handles[1], 0x16)],
+            "both links should close via local terminate (Control::Closed(0x16))"
+        );
         assert_eq!(
             hook.after_close_while_connected, 0,
-            "after_close must not run while another link is still active"
+            "IdleHook::after_close must not run while another link is still active"
         );
         assert_eq!(
             hook.after_close_calls, 1,
-            "deferred after_close should run once no active links remain"
+            "deferred IdleHook::after_close should run once no active links remain"
+        );
+        assert_eq!(
+            extras.after_close_while_connected, 0,
+            "LinkExtras::after_close must not run while another link is still active"
+        );
+        assert_eq!(
+            extras.after_close_calls, 1,
+            "deferred LinkExtras::after_close should run once no active links remain"
+        );
+    }
+
+    #[test]
+    fn reenabling_scan_with_new_params_resets_previous_cooldown() {
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+
+        let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let (_ctrl, mut runner) = central(res);
+        setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+        setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+        // Slow duty cycle: 10.24 s (0x4000 slots) interval, 2.5 ms (0x0004 slots) window.
+        setup_cmd(
+            runner.soft_mut(),
+            0x200b,
+            &[0, 0x00, 0x40, 0x04, 0x00, 1, 0],
+        );
+        setup_cmd(runner.soft_mut(), 0x200c, &[1, 0]);
+
+        let clock = FakeClock::new(0);
+        let stops = Rc::new(Cell::new(0));
+        let mut radio = FakeRadio::new(&clock, stops);
+        radio.set_primed(true);
+
+        // Run one 10 ms slice: completes the 2.5 ms window and sets a ~10.237 s cooldown.
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {},
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(10_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+
+        // Between finite runs, disable scanning, configure continuous 10 ms / 10 ms
+        // scanning, and re-enable it. The runner must discard the ~10 s cooldown.
+        setup_cmd(runner.soft_mut(), 0x200c, &[0, 0]);
+        setup_cmd(
+            runner.soft_mut(),
+            0x200b,
+            &[0, 0x10, 0x00, 0x10, 0x00, 1, 0],
+        );
+        setup_cmd(runner.soft_mut(), 0x200c, &[1, 0]);
+        radio.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+
+        let mut saw_report = false;
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while let Some(pkt) = transport::try_receive_controller_packet() {
+                                let b = pkt.payload();
+                                if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x02 {
+                                    saw_report = true;
+                                }
+                            }
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(20_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        assert!(
+            saw_report,
+            "re-enabled continuous scan inherited the previous ~10 s cooldown"
         );
     }
 

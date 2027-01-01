@@ -5,6 +5,12 @@ impl SoftRunner {
         self.scan
     }
 
+    /// Monotonic generation incremented whenever legacy scanning transitions
+    /// from disabled to enabled.
+    pub fn scan_enable_generation(&self) -> u32 {
+        self.scan_enable_gen
+    }
+
     pub fn ext_scan_state(&self) -> ExtScanState {
         self.ext_scan
     }

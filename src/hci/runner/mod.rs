@@ -286,6 +286,10 @@ pub struct SoftRunner {
     /// Next slot to poll for output, so neither link starves the other.
     flush_slot: u8,
     scan: ScanState,
+    /// Monotonic counter incremented on every legacy scan disabled -> enabled
+    /// transition so an RF owner resets per-session scan timing even when
+    /// disable + re-enable happen within one idle slice or between finite runs.
+    scan_enable_gen: u32,
     /// Extended-scan configuration; mutually exclusive with `scan`.
     ext_scan: ExtScanState,
     /// Previous poll instant; the first poll after enable only latches it.
@@ -404,6 +408,7 @@ impl SoftRunner {
             }
             core::ptr::addr_of_mut!((*dst).flush_slot).write(0);
             core::ptr::addr_of_mut!((*dst).scan).write(ScanState::default());
+            core::ptr::addr_of_mut!((*dst).scan_enable_gen).write(0);
             core::ptr::addr_of_mut!((*dst).ext_scan).write(ExtScanState::default());
             core::ptr::addr_of_mut!((*dst).ext_scan_last_us).write(None);
             core::ptr::addr_of_mut!((*dst).periodic_list)
@@ -1844,6 +1849,9 @@ impl SoftRunner {
                     if enable {
                         // §7.8.11: Filter_Duplicates is ignored on disable.
                         self.scan.filter_duplicates = params[1] != 0;
+                        if !was_enabled {
+                            self.scan_enable_gen = self.scan_enable_gen.wrapping_add(1);
+                        }
                     }
                     // The window spans one Scanning state (§4.4.3.5); only
                     // entering or leaving it resets.
