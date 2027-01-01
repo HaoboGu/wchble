@@ -154,10 +154,14 @@ pub trait ScheduledLink {
 pub enum BackgroundKind {
     Advertising,
     Scanning,
+    /// Application work using the same single background slot and RF idle
+    /// confirmation rules as advertising and scanning. Dispatch is up to the driver.
+    Application,
 }
 
-/// A background fragment. It is admitted only when the whole fragment and its
-/// exit cost fit before the next connection preparation point.
+/// A background fragment. Work ends at `end_us` and RF must be idle by
+/// `end_us + exit_us`. This release must meet every active link's deadline
+/// and leave the switch guard before the next preparation point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackgroundWindow {
     pub kind: BackgroundKind,
@@ -272,6 +276,8 @@ pub enum Decision {
         cause: CloseCause,
         reason: u8,
     },
+    /// A ticket is reserved or in flight. Passing `until_us` does not
+    /// release an in-flight owner. The driver must still report completion.
     Busy {
         until_us: u32,
     },
@@ -528,6 +534,26 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         self.faulted
     }
 
+    fn active_links(&self) -> impl Iterator<Item = &L> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|s| matches!(s.state, SlotState::Active))
+            .map(|s| &s.link)
+    }
+
+    /// Earliest preparation time across active links, in wrapping microseconds.
+    /// Returns `None` when the table is empty or all links are closing.
+    ///
+    /// Use this to size a proposed background window. Reserve the switch guard
+    /// and exit time, then use [`Self::select`] and [`Self::begin_background`]
+    /// for admission. A link deadline may fall before its preparation time.
+    pub fn earliest_active_prepare(&self) -> Option<u32> {
+        self.active_links()
+            .map(|link| link.window().prepare_us)
+            .reduce(earlier)
+    }
+
     pub fn link(&self, id: LinkId) -> Option<&L> {
         self.slots
             .iter()
@@ -673,9 +699,10 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
             };
         }
 
-        // Read and validate fresh windows.
         let mut best: Option<Candidate> = None;
-        let mut earliest_deadline: Option<u32> = None;
+        // Both sleeping and background work must yield at the first deadline,
+        // which can belong to a different link from the next one to prepare.
+        let mut gap_end = finish;
         let mut invalid: Option<(LinkId, WindowError)> = None;
         for slot in self.slots.iter() {
             let Some(slot) = slot else { continue };
@@ -687,10 +714,7 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
                 invalid = Some((slot.id, error));
                 break;
             }
-            earliest_deadline = Some(match earliest_deadline {
-                Some(d) if strictly_before(d, window.deadline_us) => d,
-                _ => window.deadline_us,
-            });
+            gap_end = earlier(gap_end, window.deadline_us);
             let candidate = Candidate {
                 id: slot.id,
                 window,
@@ -726,17 +750,12 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
             }
             if strictly_before(now, earliest) {
                 // Not ready yet. Background may still fit in the gap.
-                if let Some(decision) =
-                    self.try_background(now, finish, Some(earliest), earliest_deadline)
-                {
+                if let Some(decision) = self.try_background(now, gap_end, Some(earliest)) {
                     return decision;
                 }
-                let until = earlier(earliest, finish);
-                let until = match earliest_deadline {
-                    Some(deadline) if strictly_before(deadline, until) => deadline,
-                    _ => until,
+                return Decision::Idle {
+                    until_us: earlier(earliest, gap_end),
                 };
-                return Decision::Idle { until_us: until };
             }
             if let Some(gate) = gate {
                 if time_reached(gate, candidate.window.latest_start_us) {
@@ -774,16 +793,8 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         }
 
         // No active links: background work, if any.
-        if let Some(decision) = self.try_background(now, finish, None, earliest_deadline) {
-            return decision;
-        }
-        let mut until = finish;
-        if let Some(deadline) = earliest_deadline {
-            if strictly_before(deadline, until) {
-                until = deadline;
-            }
-        }
-        Decision::Idle { until_us: until }
+        self.try_background(now, finish, None)
+            .unwrap_or(Decision::Idle { until_us: finish })
     }
 
     /// Recheck a reserved link ticket against fresh time and link state.
@@ -866,11 +877,15 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         if strictly_before(now, start) {
             return Err(BeginError::NotReady);
         }
-        let link_prepare = self.earliest_active_prepare();
-        let gap_ok = match link_prepare {
-            Some(prepare) => background_fits(work.window, now, prepare, self.guard_us),
-            None => true,
-        };
+        // Links can be added or their bounds tightened after selection.
+        // Recheck the entire grant, including the time to stop the radio.
+        let gap_ok = self.active_links().all(|link| {
+            let window = link.window();
+            window.validate(now).is_ok()
+                && link.expiry(now).is_none()
+                && time_reached(window.deadline_us, ticket.hard_end_us)
+                && background_fits(work.window, now, window.prepare_us, self.guard_us)
+        });
         if !gap_ok
             || time_reached(start, work.window.end_us)
             || time_reached(now, ticket.hard_end_us)
@@ -1134,9 +1149,8 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
     fn try_background(
         &mut self,
         now: u32,
-        finish: u32,
+        gap_end: u32,
         link_prepare: Option<u32>,
-        deadline: Option<u32>,
     ) -> Option<Decision> {
         let work = self.background?;
         let window = work.window;
@@ -1153,21 +1167,10 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
             return Some(Decision::BackgroundMissed { id: work.id });
         }
         if strictly_before(now, start) {
-            let mut until = start;
-            if let Some(prepare) = link_prepare {
-                if strictly_before(prepare, until) {
-                    until = prepare;
-                }
-            }
-            if strictly_before(finish, until) {
-                until = finish;
-            }
-            if let Some(deadline) = deadline {
-                if strictly_before(deadline, until) {
-                    until = deadline;
-                }
-            }
-            return Some(Decision::Idle { until_us: until });
+            let until = earlier(start, gap_end);
+            return Some(Decision::Idle {
+                until_us: link_prepare.map_or(until, |prepare| earlier(prepare, until)),
+            });
         }
         let gap_ok = match link_prepare {
             Some(prepare) => background_fits(window, now, prepare, self.guard_us),
@@ -1177,7 +1180,7 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
             return None;
         }
         let hard_end = window.end_us.wrapping_add(window.exit_us);
-        if !service_fits(now, 0, hard_end) || !time_reached(finish, hard_end) {
+        if !service_fits(now, 0, hard_end) || !time_reached(gap_end, hard_end) {
             return None;
         }
         if self.next_run == 0 {
@@ -1193,15 +1196,6 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
         self.next_run = self.next_run.wrapping_add(1);
         self.dispatch = Some(Dispatch::Reserved(Work::Background(ticket)));
         Some(Decision::RunBackground { ticket, window })
-    }
-
-    fn earliest_active_prepare(&self) -> Option<u32> {
-        self.slots
-            .iter()
-            .flatten()
-            .filter(|s| matches!(s.state, SlotState::Active))
-            .map(|s| s.link.window().prepare_us)
-            .reduce(earlier)
     }
 
     fn slot_index(&self, id: LinkId) -> Option<usize> {
