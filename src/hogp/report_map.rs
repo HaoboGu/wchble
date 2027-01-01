@@ -269,9 +269,11 @@ impl Locals {
     }
 
     fn apply(&mut self, tag: u8, value: u32, size: usize) {
-        // A two-byte usage carries its page in the high byte.
-        let entry = if size == 2 {
-            ((value >> 8) as u16, (value & 0xFF) as u16)
+        // Only a four-byte (extended) usage carries its page in the high half.
+        // One- and two-byte usages take the current global usage page, so a
+        // 16-bit usage ID such as Consumer AC Pan (0x0238) keeps page 0x0C.
+        let entry = if size == 4 {
+            ((value >> 16) as u16, (value & 0xFFFF) as u16)
         } else {
             (0, value as u16)
         };
@@ -448,5 +450,141 @@ mod tests {
     fn malformed_descriptor_is_rejected() {
         assert!(ReportMap::parse(&[0x05]).is_none());
         assert!(ReportMap::parse(&[0xFE, 0x02, 0x00]).is_none());
+    }
+
+    /// Consumer AC Pan declared as a two-byte usage ID on page 0x0C.
+    const TWO_BYTE_USAGE_MAP: &[u8] = &[
+        0x05, 0x0C, // Usage Page (Consumer)
+        0x09, 0x01, // Usage (Consumer Control)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x03, //   Report ID (3)
+        0x0A, 0x38, 0x02, //   Usage (AC Pan, 0x0238)
+        0x15, 0x81, 0x25, 0x7F, //   Logical -127..127
+        0x75, 0x08, 0x95, 0x01, //   1 x 8-bit
+        0x81, 0x06, //   Input (Data,Var,Rel)
+        0xC0,
+    ];
+
+    /// Consumer AC Pan declared as a four-byte extended usage (page 0x0C).
+    const EXTENDED_USAGE_MAP: &[u8] = &[
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x02, // Usage (Mouse)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x04, //   Report ID (4)
+        0x0B, 0x38, 0x02, 0x0C, 0x00, //   Usage (0x000C0238 = page 0x0C, AC Pan)
+        0x15, 0x81, 0x25, 0x7F, //   Logical -127..127
+        0x75, 0x08, 0x95, 0x01, //   1 x 8-bit
+        0x81, 0x06, //   Input (Data,Var,Rel)
+        0xC0,
+    ];
+
+    #[test]
+    fn two_byte_usage_keeps_the_global_usage_page() {
+        let map = ReportMap::parse(TWO_BYTE_USAGE_MAP).expect("parse");
+        let report = map.report(ReportKind::Input, 3).expect("report");
+        let pan = report.find(0x0C, 0x0238).expect("AC Pan on Consumer page");
+        assert_eq!((pan.bit_offset, pan.bit_size, pan.signed), (0, 8, true));
+        // The raw 16-bit usage id must not be split into page 0x02 / usage 0x38.
+        assert!(report.find(0x02, 0x0038).is_none());
+    }
+
+    #[test]
+    fn four_byte_extended_usage_carries_its_own_page() {
+        let map = ReportMap::parse(EXTENDED_USAGE_MAP).expect("parse");
+        let report = map.report(ReportKind::Input, 4).expect("report");
+        let pan = report.find(0x0C, 0x0238).expect("AC Pan on Consumer page");
+        assert_eq!((pan.bit_offset, pan.bit_size, pan.signed), (0, 8, true));
+        assert!(report.find(0x01, 0x0238).is_none());
+    }
+
+    /// Logitech G309 Report Map as read over Bluetooth LE (183 bytes),
+    /// contributed by a G309 owner in issue #29. Report 21 is 8 bytes:
+    /// 16 buttons, 16-bit X/Y, 8-bit wheel and an 8-bit AC Pan byte.
+    const G309_REPORT_MAP: &[u8] = &[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x95, 0x08, 0x75, 0x01, 0x15, 0x00, 0x25,
+        0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x81, 0x02, 0x95, 0x06, 0x75, 0x08, 0x26, 0xFF,
+        0x00, 0x05, 0x07, 0x19, 0x00, 0x29, 0xFF, 0x81, 0x00, 0xC0, 0x05, 0x01, 0x09, 0x02, 0xA1,
+        0x01, 0x85, 0x15, 0x09, 0x01, 0xA1, 0x00, 0x95, 0x10, 0x75, 0x01, 0x15, 0x00, 0x25, 0x01,
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x81, 0x02, 0x95, 0x02, 0x75, 0x10, 0x16, 0x00, 0x80,
+        0x26, 0xFF, 0x7F, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x81, 0x06, 0x95, 0x01, 0x75, 0x08,
+        0x15, 0x80, 0x25, 0x7F, 0x09, 0x38, 0x81, 0x06, 0x05, 0x0C, 0x0A, 0x38, 0x02, 0x81, 0x06,
+        0xC0, 0xC0, 0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0x95, 0x02, 0x75, 0x10, 0x15,
+        0x01, 0x26, 0xFF, 0x02, 0x19, 0x01, 0x2A, 0xFF, 0x02, 0x81, 0x00, 0xC0, 0x06, 0x47, 0xFF,
+        0x09, 0x01, 0xA1, 0x01, 0x85, 0xF0, 0x95, 0x04, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00,
+        0x09, 0x01, 0xB1, 0x02, 0xC0, 0x06, 0x43, 0xFF, 0x0A, 0x02, 0x02, 0xA1, 0x01, 0x85, 0x11,
+        0x95, 0x13, 0x75, 0x08, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x09, 0x02, 0x81, 0x00, 0x09, 0x02,
+        0x91, 0x00, 0xC0,
+    ];
+
+    #[test]
+    fn g309_report_map_declares_expected_reports_and_lengths() {
+        assert_eq!(G309_REPORT_MAP.len(), 183);
+        let map = ReportMap::parse(G309_REPORT_MAP).expect("parse");
+        let mut ids = [0u8; 4];
+        let mut count = 0;
+        for id in map.input_ids() {
+            ids[count] = id;
+            count += 1;
+        }
+        assert_eq!(&ids[..count], &[1, 21, 3, 17]);
+
+        let keyboard = map.report(ReportKind::Input, 1).expect("report 1");
+        assert_eq!((keyboard.bit_len, keyboard.fields().len()), (56, 14));
+        assert_eq!(
+            keyboard.find(0x07, 0xE0).map(|f| f.bit_offset),
+            Some(0),
+            "left control modifier"
+        );
+
+        let mouse = map.report(ReportKind::Input, 21).expect("report 21");
+        assert_eq!(
+            (mouse.bit_len, mouse.fields().len()),
+            (64, 20),
+            "report 21 is 8 bytes, including the AC Pan byte"
+        );
+        let x = mouse.find(0x01, 0x30).expect("X");
+        assert_eq!((x.bit_offset, x.bit_size, x.signed), (16, 16, true));
+        let y = mouse.find(0x01, 0x31).expect("Y");
+        assert_eq!((y.bit_offset, y.bit_size, y.signed), (32, 16, true));
+        let wheel = mouse.find(0x01, 0x38).expect("wheel");
+        assert_eq!(
+            (wheel.bit_offset, wheel.bit_size, wheel.signed),
+            (48, 8, true)
+        );
+        let pan = mouse.find(0x0C, 0x0238).expect("AC Pan");
+        assert_eq!((pan.bit_offset, pan.bit_size, pan.signed), (56, 8, true));
+        assert_eq!(mouse.fields()[15].usage_page, 0x09, "button 16");
+
+        let consumer = map.report(ReportKind::Input, 3).expect("report 3");
+        assert_eq!(consumer.bit_len, 32);
+        let vendor_in = map.report(ReportKind::Input, 17).expect("input 17");
+        assert_eq!(vendor_in.bit_len, 152);
+        let vendor_out = map.report(ReportKind::Output, 17).expect("output 17");
+        assert_eq!(vendor_out.bit_len, 152);
+        let feature = map.report(ReportKind::Feature, 240).expect("feature 240");
+        assert_eq!(feature.bit_len, 32);
+    }
+
+    #[test]
+    fn g309_report_21_decodes_buttons_motion_wheel_and_pan() {
+        let map = ReportMap::parse(G309_REPORT_MAP).expect("parse");
+        let mouse = map.report(ReportKind::Input, 21).expect("report 21");
+        // Button 2 held, X=+5, Y=-3, wheel=-1, pan=+2 (8-byte GATT payload,
+        // no report ID prefix).
+        let payload = [0b0000_0010, 0x00, 0x05, 0x00, 0xFD, 0xFF, 0xFF, 0x02];
+        let mut values = [0i32; MAX_FIELDS];
+        let written = mouse.decode(&payload, &mut values);
+        assert_eq!(written, 20);
+        assert_eq!(
+            &values[..16],
+            &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(&values[16..20], &[5, -3, -1, 2]);
+
+        // A 7-byte payload leaves the AC Pan field unset (reads past the end).
+        let mut short = [0i32; MAX_FIELDS];
+        short[19] = 0x7F;
+        mouse.decode(&payload[..7], &mut short);
+        assert_eq!(short[19], 0x7F);
     }
 }
