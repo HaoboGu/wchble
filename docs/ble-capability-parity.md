@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-11T22:49:00+08:00"
-updated_at: "2027-01-01T02:45:45+08:00"
+updated_at: "2027-01-01T12:58:56+08:00"
 ---
 
 # BLE capability parity: WCH EVT examples vs wchble
@@ -263,6 +263,11 @@ provides no MITM protection and ADC entropy quality is unqualified.
   from 48.75 to 40 ms and the timeout from 420 ms to 2 s. LE 1M TX/RX
   limits were 251/124 B on the Peripheral. The encrypted GATT test used
   four bytes.
+- A separate [encrypted 244-byte profile](../examples/ch592-secure/README.md#encrypted-gatt-with-bounded-buffers)
+  uses ATT MTU 247 and a 124-byte ACL payload limit. Both the two-packet
+  and four-packet builds passed ten bonded reconnects. The four-packet
+  build completed 2,226 verified write, notification and read-back cycles
+  on one link over 30 minutes with no missing ACL completions.
 - With a fresh active scan during a pending connect, BlueZ completed six
   [local RPA reconnects](../examples/ch592-secure/README.md#bonded-reconnect-to-a-local-rpa) using one stored
   identity across five boots. Initiator HCI matched all six CRC-valid
