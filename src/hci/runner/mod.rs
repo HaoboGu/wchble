@@ -306,6 +306,9 @@ pub struct SoftRunner {
     /// Filter_Duplicates window; cleared with every scan-enable transition.
     dedup: DedupCache,
     pending_connect: Option<CreateConnRequest>,
+    /// Monotonic counter incremented on every accepted `LE Create Connection`
+    /// so an RF owner can tell apart a cancel + identical-parameter retry.
+    pending_connect_gen: u32,
     adv_reports_dropped: u32,
     pending_reply: Option<Packet>,
     /// Input held under backpressure per slot, with the scope stamped at the
@@ -412,6 +415,7 @@ impl SoftRunner {
             core::ptr::addr_of_mut!((*dst).pending_sync_meta).write([None; 2]);
             core::ptr::addr_of_mut!((*dst).dedup).write(DedupCache::new());
             core::ptr::addr_of_mut!((*dst).pending_connect).write(None);
+            core::ptr::addr_of_mut!((*dst).pending_connect_gen).write(0);
             core::ptr::addr_of_mut!((*dst).adv_reports_dropped).write(0);
             core::ptr::addr_of_mut!((*dst).pending_reply).write(None);
             core::ptr::addr_of_mut!((*dst).pending_input).write([None; MAX_LINKS]);

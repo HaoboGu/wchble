@@ -179,6 +179,13 @@ impl SoftRunner {
         self.pending_connect
     }
 
+    /// Monotonic generation of the current [`Self::pending_connect`] request.
+    /// Increments on every accepted `LE Create Connection` so callers can
+    /// distinguish a cancel + identical-parameter retry from the old attempt.
+    pub fn pending_connect_generation(&self) -> u32 {
+        self.pending_connect_gen
+    }
+
     /// The RF owner calls this once it has resolved the pending request
     /// (success or initiator timeout) so a later cancel is rejected.
     pub fn clear_pending_connect(&mut self) {
@@ -278,6 +285,7 @@ impl SoftRunner {
         }
         let mut peer_addr = [0; 6];
         peer_addr.copy_from_slice(&params[6..12]);
+        self.pending_connect_gen = self.pending_connect_gen.wrapping_add(1);
         self.pending_connect = Some(CreateConnRequest {
             peer_addr,
             peer_random: peer_kind == 1,

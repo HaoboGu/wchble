@@ -70,6 +70,10 @@ struct RunnerState<const N: usize> {
     /// receives a slot at least [`SCAN_IDLE_US`] wide so `FutureIdle` cannot
     /// be starved when a tight link interval repeatedly cuts scan gaps short.
     need_host_idle: bool,
+    /// Set when a link closes while other links remain active, so unbounded
+    /// `IdleHook::after_close` work (such as `BondIdleHook::after_close` ->
+    /// `flush(None)`) is deferred until no links remain.
+    pending_after_close: bool,
     stop_unconfirmed: bool,
     /// Link whose retirement must finish once `recover_quiescent` confirms idle:
     /// `(id, explicit_reason)`. `None` derives `0x3e` (establishing) or `0x1f`
@@ -88,6 +92,7 @@ impl<const N: usize> RunnerState<N> {
             next_scan: None,
             scan_window_elapsed_us: 0,
             need_host_idle: false,
+            pending_after_close: false,
             stop_unconfirmed: false,
             pending_retire: None,
         }
@@ -236,6 +241,7 @@ impl CentralConfig {
 }
 
 struct Initiator {
+    generation: u32,
     request: CreateConnRequest,
     params: ConnectParams,
     deadline_us: u32,
@@ -369,6 +375,7 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                 _ => 0x1f,
             });
             close_slot(soft, &mut state.slots, slot, reason);
+            state.pending_after_close = true;
             state.scan_window_elapsed_us = 0;
             state.need_host_idle = false;
         }
@@ -440,13 +447,19 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
 
             let resetting = soft.reset_pending();
 
+            if state.pending_after_close && links.is_empty() && !resetting {
+                state.pending_after_close = false;
+                idle.after_close(soft);
+            }
+
             match soft.pending_connect() {
                 None => state.initiator = None,
                 Some(request) => {
+                    let generation = soft.pending_connect_generation();
                     if state
                         .initiator
                         .as_ref()
-                        .is_some_and(|i| i.request != request)
+                        .is_some_and(|i| i.generation != generation || i.request != request)
                     {
                         state.initiator = None;
                     }
@@ -454,8 +467,14 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                         if let Some((id, _)) = state.bg_work.take() {
                             let _ = links.remove_background(id);
                         }
-                        state.initiator =
-                            prepare_initiator(soft, &config, &state.slots, request, now);
+                        state.initiator = prepare_initiator(
+                            soft,
+                            &config,
+                            &state.slots,
+                            request,
+                            generation,
+                            now,
+                        );
                         state.scan_window_elapsed_us = 0;
                         state.next_scan = None;
                     }
@@ -638,7 +657,12 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                             let _ = links.complete(ticket, outcome);
                             let _ = links.discard(ticket.id());
                             close_slot(soft, &mut state.slots, slot, reason);
-                            idle.after_close(soft);
+                            if links.is_empty() {
+                                state.pending_after_close = false;
+                                idle.after_close(soft);
+                            } else {
+                                state.pending_after_close = true;
+                            }
                             state.scan_window_elapsed_us = 0;
                             state.next_scan = None;
                             state.need_host_idle = false;
@@ -758,7 +782,12 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                     }
                     let _ = links.discard(id);
                     close_slot(soft, &mut state.slots, id.slot(), reason);
-                    idle.after_close(soft);
+                    if links.is_empty() {
+                        state.pending_after_close = false;
+                        idle.after_close(soft);
+                    } else {
+                        state.pending_after_close = true;
+                    }
                     state.scan_window_elapsed_us = 0;
                     state.next_scan = None;
                     state.need_host_idle = false;
@@ -1000,6 +1029,7 @@ fn reset_all<A: AesFromKey, R: LinkRadio, C: InstantUs, const N: usize>(
     state.scan_window_elapsed_us = 0;
     state.next_scan = None;
     state.need_host_idle = false;
+    state.pending_after_close = false;
     state.pending_retire = None;
     soft.clear_pending_connect();
     soft.clear_links_establishing();
@@ -1019,6 +1049,7 @@ fn prepare_initiator<const N: usize>(
     config: &CentralConfig,
     slots: &[Option<SlotRecord>; N],
     request: CreateConnRequest,
+    generation: u32,
     now: u32,
 ) -> Option<Initiator> {
     let access_addr = loop {
@@ -1052,6 +1083,7 @@ fn prepare_initiator<const N: usize>(
     }
 
     Some(Initiator {
+        generation,
         request,
         params,
         deadline_us: now.wrapping_add(config.initiator_timeout_us),
@@ -1457,8 +1489,9 @@ mod tests {
                 setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
                 create_conn(runner.soft_mut(), 0, PEER_A);
                 let req = runner.soft().pending_connect().unwrap();
+                let gen = runner.soft().pending_connect_generation();
                 let cfg = CentralConfig::new(FEATURES);
-                let mut init = prepare_initiator(runner.soft_mut(), &cfg, &[None; 1], req, 0);
+                let mut init = prepare_initiator(runner.soft_mut(), &cfg, &[None; 1], req, gen, 0);
 
                 let clock = FakeClock::new(100);
                 let stops = Rc::new(Cell::new(0));
@@ -2655,8 +2688,9 @@ mod tests {
             setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
             create_conn(runner.soft_mut(), 0, PEER_A);
             let req = runner.soft().pending_connect().unwrap();
+            let gen = runner.soft().pending_connect_generation();
             let cfg = CentralConfig::new(FEATURES);
-            let mut init = prepare_initiator(runner.soft_mut(), &cfg, &[None; 1], req, 0);
+            let mut init = prepare_initiator(runner.soft_mut(), &cfg, &[None; 1], req, gen, 0);
 
             let clock = FakeClock::new(100);
             let stops = Rc::new(Cell::new(0));
@@ -2922,6 +2956,239 @@ mod tests {
         }
         assert!(!hook.after_close.is_empty());
         assert!(hook.after_close.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn identical_retry_after_cancel_gets_fresh_initiator_timeout() {
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+
+        let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let (_ctrl, mut runner) = central(res);
+        setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+        setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+        create_conn(runner.soft_mut(), 0, PEER_A);
+
+        let clock = FakeClock::new(0);
+        let stops = Rc::new(Cell::new(0));
+        let mut radio = FakeRadio::new(&clock, stops);
+        radio.set_primed(true);
+
+        // First run consumes 15 ms of the 20 ms initiator timeout (deadline at 20 ms).
+        let mut cfg = CentralConfig::new(FEATURES).with_duration_us(15_000);
+        cfg.initiator_timeout_us = 20_000;
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while transport::try_receive_controller_packet().is_some() {}
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    cfg,
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+
+        // Cancel and immediately retry with identical parameters before the
+        // outer loop observes `pending_connect() == None`, then advance past
+        // the cancelled attempt's original 20 ms deadline (to t = 25 ms).
+        setup_cmd(runner.soft_mut(), 0x200e, &[]);
+        create_conn(runner.soft_mut(), 0, PEER_A);
+        clock.advance(10_000);
+
+        // Run 10 ms (t = 25..35 ms) with no advertisement: the retried attempt
+        // has a fresh 20 ms timeout (deadline at 45 ms) and must NOT expire yet.
+        let mut statuses = Vec::new();
+        let mut cfg2 = CentralConfig::new(FEATURES).with_duration_us(10_000);
+        cfg2.initiator_timeout_us = 20_000;
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while let Some(pkt) = transport::try_receive_controller_packet() {
+                                let b = pkt.payload();
+                                if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x01 {
+                                    statuses.push(b[3]);
+                                }
+                            }
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    cfg2,
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        assert_eq!(
+            statuses,
+            vec![0x02],
+            "expected only the 0x02 cancel event and no premature 0x3e timeout: {statuses:?}"
+        );
+
+        // Advertisement arrives at t ~ 35 ms (within the fresh 45 ms deadline) -> connects.
+        radio.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+        let mut cfg3 = CentralConfig::new(FEATURES).with_duration_us(40_000);
+        cfg3.initiator_timeout_us = 20_000;
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while let Some(pkt) = transport::try_receive_controller_packet() {
+                                let b = pkt.payload();
+                                if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x01 {
+                                    statuses.push(b[3]);
+                                }
+                            }
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    cfg3,
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        assert_eq!(statuses, vec![0x02, 0x00]);
+        assert!(runner.soft().bridge_slot(0).is_connected());
+    }
+
+    #[test]
+    fn after_close_is_deferred_while_another_link_is_active() {
+        if MAX_LINKS < 2 {
+            return;
+        }
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+
+        struct CloseHook {
+            clock: FakeClock,
+            handles: Vec<u16>,
+            disconnects: Vec<u16>,
+            second_issued: bool,
+            disc0_issued: bool,
+            disc1_issued: bool,
+            after_close_calls: usize,
+            after_close_while_connected: usize,
+        }
+
+        impl IdleHook for CloseHook {
+            fn on_idle(&mut self, soft: &mut SoftRunner, until_us: u32, _deadline: Option<u32>) {
+                soft.pump_once();
+                while let Some(pkt) = transport::try_receive_controller_packet() {
+                    let b = pkt.payload();
+                    if pkt.kind != PacketKind::Event {
+                        continue;
+                    }
+                    if b[0] == 0x3e && b[2] == 0x01 && b[3] == 0x00 {
+                        let h = u16::from_le_bytes([b[4], b[5]]);
+                        self.handles.push(h);
+                        if self.handles.len() == 1 && !self.second_issued {
+                            self.second_issued = true;
+                            create_conn(soft, 0, PEER_B);
+                        } else if self.handles.len() == 2 && !self.disc0_issued {
+                            self.disc0_issued = true;
+                            let mut p = [0u8; 3];
+                            p[0..2].copy_from_slice(&self.handles[0].to_le_bytes());
+                            p[2] = 0x13;
+                            cmd(soft, 0x0406, &p);
+                        }
+                    } else if b[0] == 0x05 {
+                        let h = u16::from_le_bytes([b[3], b[4]]);
+                        self.disconnects.push(h);
+                        if self.disconnects.len() == 1 && !self.disc1_issued {
+                            self.disc1_issued = true;
+                            let mut p = [0u8; 3];
+                            p[0..2].copy_from_slice(&self.handles[1].to_le_bytes());
+                            p[2] = 0x13;
+                            cmd(soft, 0x0406, &p);
+                        }
+                    }
+                }
+                soft.pump_once();
+                let now = self.clock.now();
+                if !reached(now, until_us) {
+                    self.clock.advance(until_us.wrapping_sub(now));
+                } else {
+                    self.clock.advance(100);
+                }
+            }
+
+            fn after_close(&mut self, soft: &mut SoftRunner) {
+                self.after_close_calls += 1;
+                if soft.any_link_connected() {
+                    self.after_close_while_connected += 1;
+                }
+            }
+        }
+
+        let mut slot = MaybeUninit::<CentralResources>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let (_ctrl, mut runner) = central(res);
+        setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+        setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+        create_conn(runner.soft_mut(), 0, PEER_A);
+
+        let clock = FakeClock::new(0);
+        let stops = Rc::new(Cell::new(0));
+        let mut radio = FakeRadio::new(&clock, stops);
+        radio.set_primed(true);
+        // Link 0 establishes, Link 1 establishes, then empty ACK frames let
+        // both links complete LL_TERMINATE_IND cleanly one after another.
+        radio.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+        radio.push(FakeRadio::frame(adv_ind(PEER_B, false)));
+        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+        // Subsequent events carry toggling NESN/SN ACKs (or peer terminate ACKs)
+        // — using supervision timeout on disconnect or ACK replies.
+        for _ in 0..8 {
+            radio.push(FakeRadio::frame(vec![0x0d, 0x00]));
+        }
+
+        let mut hook = CloseHook {
+            clock: clock.clone(),
+            handles: Vec::new(),
+            disconnects: Vec::new(),
+            second_issued: false,
+            disc0_issued: false,
+            disc1_issued: false,
+            after_close_calls: 0,
+            after_close_while_connected: 0,
+        };
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut hook,
+                &mut NoopExtras::default(),
+                CentralConfig::new(FEATURES).with_duration_us(1_000_000),
+            )
+        };
+        assert_eq!(outcome, CentralOutcome::BudgetElapsed);
+        assert_eq!(hook.handles.len(), 2);
+        assert_eq!(hook.disconnects.len(), 2);
+        assert_eq!(
+            hook.after_close_while_connected, 0,
+            "after_close must not run while another link is still active"
+        );
+        assert_eq!(
+            hook.after_close_calls, 1,
+            "deferred after_close should run once no active links remain"
+        );
     }
 
     #[test]
