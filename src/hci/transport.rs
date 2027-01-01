@@ -30,22 +30,12 @@ pub const HCI_PACKET_CAPACITY: usize = 128;
 pub const HCI_PACKET_CAPACITY: usize = 255;
 
 const HOST_TO_CONTROLLER_CAPACITY: usize = 1;
-#[cfg(feature = "small-ram")]
+#[cfg(feature = "hci-compact")]
 const CONTROLLER_TO_HOST_CAPACITY: usize = 2;
-#[cfg(not(feature = "small-ram"))]
+#[cfg(not(feature = "hci-compact"))]
 const CONTROLLER_TO_HOST_CAPACITY: usize = 4;
 
-/// Link slots the transport can attribute packets to. `small-ram` builds one
-/// (or two with `dual-link`), the default builds two, and `multi-link` builds
-/// four for 1P+3C.
-#[cfg(all(feature = "small-ram", not(feature = "dual-link")))]
-pub const MAX_LINKS: usize = 1;
-#[cfg(all(feature = "small-ram", feature = "dual-link"))]
-pub const MAX_LINKS: usize = 2;
-#[cfg(all(not(feature = "small-ram"), feature = "multi-link"))]
-pub const MAX_LINKS: usize = 4;
-#[cfg(all(not(feature = "small-ram"), not(feature = "multi-link")))]
-pub const MAX_LINKS: usize = 2;
+pub use crate::ll::sched::MAX_LINKS;
 
 /// Identity of a link slot. The HCI handle is a protocol label, not identity:
 /// a reused handle gets a new generation. Generation zero is never live.
@@ -737,7 +727,7 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn completed(handle: u16) -> Packet {
         super::super::connection::event_packet(0x13, &[1, handle as u8, (handle >> 8) as u8, 1, 0])
     }
@@ -756,7 +746,7 @@ mod tests {
         super::super::connection::event_packet(0x05, &[0, 1, 0, 0x13])
     }
 
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn connection_complete() -> Packet {
         super::super::connection::event_packet(0x3e, &[0x01; 19])
     }
@@ -798,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn scoped_discard_keeps_the_other_link() {
         let _guard = crate::hci::test_lock::lock();
         drain_channels_for_test();
@@ -837,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn aggregated_completed_packets_keep_the_other_links_entries() {
         let _guard = crate::hci::test_lock::lock();
         drain_channels_for_test();
@@ -873,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn reset_discard_drops_link_data_but_keeps_command_replies() {
         let _guard = crate::hci::test_lock::lock();
         drain_channels_for_test();

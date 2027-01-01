@@ -525,7 +525,7 @@ mod tests {
     use crate::ll::link::tests::{
         bad_crc_frame, params, FakeClock, FakeRadio, CONNECT_END, FINISH,
     };
-    use crate::ll::link::{self, Control, EventEnd, Session, X1Snapshot};
+    use crate::ll::link::{self, Control, EventEnd, Session};
     use crate::rf::txrx::{DmaBuf, MAX_PDU, RX_DMA_MIN};
 
     struct Counters {
@@ -713,16 +713,14 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
     fn full_acl_queue_reports_backpressure_without_closing() {
         let _serial = serial();
         let mut b = Bench::new();
         b.radio.push(FakeRadio::bad_frame(bad_crc_frame(0x01, &[])));
         assert_eq!(b.event(), EventEnd::Continue);
 
-        // Fill the bridge's five RX slots from the Host side.
-        // The bridge holds five RX slots.
-        for _ in 0..5 {
+        // Fill whichever RX depth this build uses.
+        for _ in 0..crate::hci::connection::RX_CAPACITY {
             b.soft
                 .bridge
                 .receive_acl(2, &[0xaa, 0xbb, 0xcc, 0xdd])
@@ -772,7 +770,7 @@ mod tests {
     }
 
     /// (event code, handle, reason) for the lifecycle packets a Host reads.
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn event_kind(packet: &crate::hci::transport::Packet) -> (u8, u16, u8) {
         let payload = packet.payload();
         match payload[0] {
@@ -786,7 +784,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn read_events() -> std::vec::Vec<(u8, u16, u8)> {
         let mut out = std::vec::Vec::new();
         while let Some(packet) = transport::try_receive_controller_packet() {
@@ -795,7 +793,7 @@ mod tests {
         out
     }
 
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn new_session(clock: &FakeClock) -> Session<crate::crypto::aes::Aes128> {
         let now = clock.now();
         Session::new(
@@ -811,7 +809,7 @@ mod tests {
         )
     }
 
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn connect(
         soft: &mut SoftRunner,
         radio: &mut FakeRadio,
@@ -843,7 +841,7 @@ mod tests {
     /// The Host stalls, so the event slots fill; the next publish fails with
     /// 0x1f without emitting a bogus disconnect, and draining recovers.
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(feature = "hci-compact"))]
     fn stalled_host_backpressure_fails_publish_cleanly_and_recovers() {
         let _serial = serial();
         let clock = FakeClock::new(0);
@@ -992,7 +990,7 @@ mod tests {
     /// Two live links must not publish the same HCI handle: the transport
     /// routes ACL data by it, so slot 1 gets its own label.
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(single_link))]
     fn two_slots_publish_distinct_handles() {
         let _serial = serial();
         let mut soft = SoftRunner::new();
@@ -1044,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "small-ram"))]
+    #[cfg(not(single_link))]
     fn encryption_change_cannot_cross_slots() {
         let _serial = serial();
         let mut b = Bench::new();
