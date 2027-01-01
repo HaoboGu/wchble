@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T09:57:40+08:00"
-updated_at: "2027-01-01T21:14:42+08:00"
+updated_at: "2027-01-01T22:02:45+08:00"
 ---
 
 # Core Diagnostic & Verification Methods
@@ -13,14 +13,14 @@ For known failure modes and fixes indexed by symptom, see [engineering pitfalls]
 
 | Question / symptom | Method ID | Primary tool / artifact | Key signal |
 | --- | --- | --- | --- |
-| Did packets actually radiate, and what happened on air? | [DIAG-01](#diag-01) | nRF BLE Sniffer / Wireshark | `T_IFS` 150 µs budget, SN/NESN poll repeats, true LL length |
+| Did packets actually radiate, and what happened on air? | [DIAG-01](#diag-01) | nRF BLE Sniffer / Wireshark | `T_IFS` 150 ± 2 µs, SN/NESN poll repeats, LL payload length |
 | Why did a link stall, retry, or drop? | [DIAG-02](#diag-02) | Post-run SRAM readout (`STATS`, `HOST_STATS`, etc.) | `TX_LATE`, `RX_BACKPRESSURE`, `DUP`, `RETX`, `SUPV`, `BRIDGE_FAIL` |
 | Will firmware overflow SRAM or stack at runtime? | [DIAG-03](#diag-03) | `ram-mem.x` + watermark + `-Zemit-stack-sizes` | `_stack_start - _ebss`, watermark, nested call-path sum |
 | Did a refactor move hot code out of `.highcode` or break DMA? | [DIAG-04](#diag-04) | `llvm-objdump -h` / `llvm-nm` | `.highcode` symbols, CH573 `0x2000_4000..0x2000_8000` DMA bounds |
 | Does an LL/HCI change hold across all chip feature combinations? | [DIAG-05](#diag-05) | `Harness` + `FakeRadio` + `cargo test --lib` | Determinism at timer wrap (`u32::MAX`) & full chip matrix |
 | Does the build survive repeated connects and 30-min holds? | [DIAG-06](#diag-06) | `short-run` / `long-run` / `long-run-1800` + BlueZ / dual-board | 10/10 reconnects, 1,800 s hold, `SUPV = 0`, `errors = 0` |
 | Is poor RSSI / RX sensitivity our RF driver or the board? | [DIAG-07](#diag-07) | Same-board vendor EVT library A/B | Focus RSSI delta (e.g., −89 dBm vs −60 dBm) |
-| Do bond storage and supervision recovery survive faults? | [DIAG-08](#diag-08) | `bond-fault` / `0x1f` stop fault injection | Dual-copy bond reload, supervision recovery |
+| Do bonds and connections recover from faults? | [DIAG-08](#diag-08) | `bond-fault` / `FakeRadio` | Bond reload, disconnect reasons, no rearm until RF stop is confirmed |
 
 ---
 
@@ -31,12 +31,13 @@ For known failure modes and fixes indexed by symptom, see [engineering pitfalls]
 
 **Procedure**:
 1. Never treat `TX_DONE` or a local timeout as proof of radiation; capture on air with an nRF BLE Sniffer (or second receiver).
-2. Measure inter-frame spacing (`T_IFS`) directly on `SCAN_RSP`, empty replies, and long ATT/notification responses (target: ~150 µs; verified examples record 147–152 µs).
+2. Measure `T_IFS` from the end of one packet to the start of the reply for `SCAN_RSP`, empty replies and long ATT responses. Core 5.4 Vol 6 Part B §4.2.1 specifies **150 ± 2 µs**. Historical sniffer readings span 147–152 µs. Recheck outliers such as 147 µs with a calibrated timebase and report measurement uncertainty before judging compliance.
 3. Check **SN/NESN** on consecutive Central polls:
    - If an empty poll repeats with unchanged SN/NESN before a long response, check `TX_LATE` and capture gaps before attributing the retry to RF loss.
 4. Check **on-air LL payload lengths**:
-   - Confirm negotiated DLE (e.g., 122–124 B or 251 B LL payloads) rather than 27-byte L2CAP fragmentation masquerading as large GATT reads/writes.
-   - On **encrypted** links, `LLID=3` control PDUs (`LL_LENGTH_REQ/RSP`, etc.) are AES-CCM ciphertext, so Wireshark shows bogus opcodes (`0xda`, `0xeb`). Do not treat post-encryption `ll_control` opcodes as firmware bugs; verify DLE from the plaintext LL header length and account for the MIC.
+   - Check individual LL Data PDUs in each direction. Large GATT transfers can still use 27-byte fragments. The largest observed payload gives a lower bound on the effective octet limit.
+   - For nonempty encrypted Data PDUs, subtract the 4-byte MIC from the cleartext LL Length field to recover payload size. Decode encrypted LL control opcodes only with a decrypted capture.
+   - Verify effective TX and RX octet **and time** limits from the [HCI LE Data Length Change event](../src/hci/connection.rs) or controller state. Cross-check both peers' `LL_LENGTH_REQ/RSP` fields when visible and account for the active PHY ([PIT-LL-05](pitfalls.md#pit-ll-05)).
 5. Check control procedures (`LL_PHY_REQ/RSP`, `LL_LENGTH_REQ/RSP`, `LL_TERMINATE_IND` ACK) and channel sequence (CSA #2 hopping vs CSA #1).
 6. **Sniffer tooling caveats**:
    - `nrfutil-ble-sniffer --follow-by-name` resolves the name only once at startup; prefer `--follow <addr> random` and wait for `Sending follow request`.
@@ -137,7 +138,7 @@ For known failure modes and fixes indexed by symptom, see [engineering pitfalls]
 **Procedure**:
 1. Choose a finite run supported by the example. Check the duration and final stage in the selected build before reading SRAM ([DIAG-02](#diag-02)).
 2. **Linux / macOS peer checks**:
-   - Linux BlueZ: when checking for **no notification** after a rejected write, `StartNotify` can echo a subsequent read into the same callback. With Bleak 3, use `bluez={"use_start_notify": False}` on a characteristic supporting `AcquireNotify`. Confirm the ATT error, unchanged read-back, firmware notification count and sniffer opcode `0x1B` count. At MTU 247 BlueZ sends a 245-byte write using Prepare Write, so a server without queued writes may return `0x06` before the characteristic sees the value.
+   - Linux BlueZ: when checking for **no notification** after a rejected write, `StartNotify` can echo a subsequent read into the same callback. With Bleak 3, use `bluez={"use_start_notify": False}` on a characteristic supporting `AcquireNotify`. Expect an ATT error for a rejected Write Request and silence for a rejected Write Command ([PIT-HOST-03](pitfalls.md#pit-host-03)). Check unchanged read-back and firmware notification counts. Count `0x1B` notifications on a plaintext or decrypted trace. At MTU 247 BlueZ sends a 245-byte write using Prepare Write, so a server without queued writes may return `0x06` before the characteristic sees the value.
    - Linux BlueZ: multi-cycle connect, GATT read/write/notify, bonded reconnect (e.g., 10/10 cycles), and 1,800 s sustained connection holds.
    - macOS CoreBluetooth: always run peer scripts in the foreground or inside `tmux` (never under `nohup` or backgrounded shells, which suppress `didDiscover` callbacks silently), and rotate static identity addresses when changing GATT layouts so OS caching does not hide new characteristics.
 3. **Dual-board & TX-only fixture checks**:
@@ -161,11 +162,15 @@ For known failure modes and fixes indexed by symptom, see [engineering pitfalls]
 ## DIAG-08
 **Fault injection & recovery verification**
 
-**When to use**: Validating DataFlash bond persistence and link-layer/host recovery paths ([PIT-LL-02](pitfalls.md#pit-ll-02), [PIT-SEC-02](pitfalls.md#pit-sec-02)).
+**When to use**: Validating DataFlash bond persistence and link-layer/host recovery paths ([PIT-LL-08](pitfalls.md#pit-ll-08), [PIT-SEC-02](pitfalls.md#pit-sec-02)).
 
 **Procedure**:
 1. **Truncated bond write (`bond-fault`)**: Use a dedicated test board with isolated bond storage. Enable `bond-fault` on `examples/ch582-trouble-gatt`, trigger a torn write via the control characteristic, reboot, and verify `BondManager` cleanly recovers the intact copy and completes bonded reconnect.
-2. **Supervision / unconfirmed stop (`0x1f`)**: Inject missed ACKs or abrupt peer drop to verify supervision timeout (`0x08`) or unconfirmed terminate (`0x1f`) cleanly tears down the link and returns the controller to advertising.
+2. **Supervision timeout**. Establish a link, then stop peer traffic. When supervision expires first, expect one disconnect with `0x08`. Check advertising recovery separately if the application enables it.
+3. **Unacknowledged local termination**. Queue `LL_TERMINATE_IND` and withhold its ACK. Expect `0x22` if `T_terminate` expires before or at the supervision deadline. If supervision expires first on an established link, expect `0x08`.
+4. **Unconfirmed RF stop**. In the [link tests](../src/ll/link/tests.rs), force a close with `FakeRadio.stop_ok = false`. Expect `Control::StopTimeout` with no disconnect, radio rearm or advertising restart. Set `stop_ok = true` and retry. Verify exactly one close after the radio confirms idle.
+
+The [link layer](../src/ll/link.rs) can report `0x1f` for an HCI bridge failure. Keep that fault separate from the timeout and RF stop cases.
 
 ---
 

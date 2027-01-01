@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T09:57:40+08:00"
-updated_at: "2027-01-01T21:13:49+08:00"
+updated_at: "2027-01-01T22:03:26+08:00"
 ---
 
 # Engineering Pitfalls & Lessons Learned
@@ -28,9 +28,9 @@ For step-by-step investigation workflows and exact commands, see [diagnostic met
 | Missed Host connection-update events, `0x7fff` wrap bugs, or spurious anchor-move events | All | [PIT-LL-02](#pit-ll-02) | Use `validate_instant()`, handle `instant == event_counter`, report only param changes |
 | `DataLength::new()` advertises 247 B RX under `hci-packet-128` | All | [PIT-LL-03](#pit-ll-03) | Cap `local_rx_octets` to `HCI_PACKET_CAPACITY - 4`; derive test expectations |
 | `TX_LATE` increments `RETX` and causes repeated empty polls on air | All | [PIT-LL-04](#pit-ll-04) | Distinguish late starts from RF CRC loss via sniffer ([DIAG-01](diagnostics.md#diag-01)) + `TX_LATE` ([DIAG-02](diagnostics.md#diag-02)) |
-| Encrypted ACL >27 B refused (`MaxTxOctets + 4` MIC) or truncated mid-packet | All | [PIT-LL-05](#pit-ll-05) | Keep pre-DLE RX >=31 B, add 4 B MIC, cap by `MaxTxTime`, ACK last fragment only |
+| Encrypted ACL >27 B refused (`MaxTxOctets + 4` MIC) or truncated mid-packet | All | [PIT-LL-05](#pit-ll-05) | Keep pre-DLE RX >=31 B, add 4 B MIC, cap by `MaxTxTime`, return HCI credit after final ACK |
 | CSA #2 channel hopping passes event 0 then diverges | All | [PIT-LL-06](#pit-ll-06) | Reverse bits per byte in `perm()` (not 16-bit); check Vol 6 Part C vectors |
-| Central `0x0F` / `AuxPtr` / `Filter_Duplicates` / `ADV_IND` spec violations | All | [PIT-LL-07](#pit-ll-07) | Central sends `UPDATE_IND`/`REJECT_EXT`; `AuxPtr` at `rx+offset`; key dedup by addr; `ADV_NONCONN_IND` for TX-only |
+| Central `0x0F` / `AuxPtr` / `Filter_Duplicates` / `ADV_IND` spec violations | All | [PIT-LL-07](#pit-ll-07) | Check Central responses, AUX timing, ADI-aware filtering and TX-only PDU type |
 | Shared `Packet` metadata breaks pairing or late ACK drops `LL_TERMINATE_IND` | All | [PIT-LL-08](#pit-ll-08) | Keep metadata off `bt_hci::Packet`; persist `remote_terminate`; close Central on ACK TX |
 | Link-time `_stack_start - _ebss` passes while runtime stack overflows | CH573, CH582 | [PIT-MEM-01](#pit-mem-01) | Pair `ram-mem.x` `ASSERT` with stack-paint watermark and `-Zemit-stack-sizes` ([DIAG-03](diagnostics.md#diag-03)) |
 | Trouble SMP pairing overflows CH573 18 KiB SRAM | CH573 | [PIT-MEM-02](#pit-mem-02) | Keep linker guard enabled; document `SRAM-limited` with call-path sums |
@@ -202,15 +202,15 @@ For step-by-step investigation workflows and exact commands, see [diagnostic met
 - **Trace**: PR #104 (`83de93a`), [examples/ch573-trouble-adv/README.md](../examples/ch573-trouble-adv/README.md#dle-response-timing).
 
 ### PIT-LL-05
-**Encrypted on-air PDU = `MaxTxOctets + 4` (MIC); refused PDUs are never ACKed**
+**Budget for the MIC on encrypted data and retain HCI credit through the final fragment**
 
 - **Scope / Tags**: `all-chips`, `dle`, `encryption`, `mic`, `fragmentation`, `supervision-timeout`
 - **Symptom**: Large encrypted GATT writes fail with supervision timeout or status 133 while `tx_err = 0`; or ATT replies truncate silently mid-packet.
-- **Root cause**: Core spec `LL_LENGTH` octets count plaintext payload, while encrypted PDUs add a 4-byte MIC on air (e.g., 24 B un-DLE Android = 28 B on air; `MaxTxOctets=128` = 132 B on air). Refusing a PDU before TX leaves it un-ACKed so the peer retries until supervision timeout. Separately, returning HCI credit before the *last* LL fragment truncates multi-fragment ATT replies.
+- **Root cause**: The `LL_LENGTH` octet limits count plaintext payload. For nonempty encrypted Data PDUs, the LL Length field includes a 4-byte MIC. A 24 B payload therefore has Length 28. A receiver that refuses the PDU leaves it unacknowledged and the peer may retry until supervision expires. Returning HCI credit before the last LL fragment can truncate multi-fragment ATT replies.
 - **Fix & Guardrail**:
   - Keep pre-DLE RX ceiling >= 31 B (`27 + 4` MIC) and recompute RX/TX ceilings whenever encryption toggles.
   - Apply the negotiated octet and time limits separately in each direction. Include the MIC in the on-air time budget and recompute the ceiling for the active PHY after an update (PR #114).
-  - Scale RX capture windows for 251 B (~2.09 ms on LE 1M) rather than fixed 500–700 µs timeouts.
+  - Size the RX window for the full packet plus timing margin. On LE 1M, airtime is `80 + 8 × Length` µs. For 251 B of plaintext, allow 2,088 µs without encryption or **2,120 µs** with encryption (Length 255 including the MIC).
   - Return the HCI `acl_tag` credit only when the final LL fragment is ACKed.
 - **Trace**: `src/ll/dle.rs`, `src/ll/link.rs`.
 
@@ -231,9 +231,11 @@ For step-by-step investigation workflows and exact commands, see [diagnostic met
 - **Root cause**:
   - Core Vol 6 Part B §5.1.7.2 requires Central to respond to `LL_CONNECTION_PARAM_REQ` (`0x0F`) with `LL_CONNECTION_UPDATE_IND` or `LL_REJECT_EXT_IND`, never `0x10`.
   - `AuxPtr` offset is relative to the *capture timestamp* of the primary PDU (`ref_time + offset`), not end-of-parse.
-  - `Filter_Duplicates` keys strictly by device address (resolved identity when enabled), ignores payload changes, and retains its window across mode switches while inside Scanning state.
+  - Core 5.4 Vol 6 Part B §4.4.3.5 defines duplicates by device address while the Link Layer stays in the Scanning state for legacy PDUs and `ADV_EXT_IND` without ADI. Payload changes alone do not reset this window.
+  - With ADI, compare the DID with the previous DID for the same address and SID. A new SID or changed DID warrants a new report. Treat anonymous advertising as one distinct device for this comparison. Allow a more complete report after an incomplete one.
+  - The [current scanner](../src/hci/runner/scan.rs) keys legacy reports by address type and address, using the identity when resolved. Extended reports also use SID when available. The scanner skips anonymous deduplication and does not track DID, so it can suppress a changed DID within one SID.
   - TX-only `ADV_IND` without `SCAN_RSP` can be held/dropped by active-scanning reassemblers (e.g., Android).
-- **Fix & Guardrail**: Dispatch `on_central_pdu` separately for `0x0F`; schedule AUX RX at `capture_time + offset` minus ~400 µs + 500 ppm margin; use `ADV_NONCONN_IND` for TX-only smoke tests.
+- **Fix & Guardrail**: Dispatch `on_central_pdu` separately for `0x0F`. Schedule AUX RX at `capture_time + offset` minus ~400 µs + 500 ppm margin. Test same-address reports with different SIDs and with a changed DID on one SID. Use `ADV_NONCONN_IND` for TX-only smoke tests.
 - **Trace**: `src/ll/link/central.rs`, `src/hci/runner/mod.rs`.
 
 ### PIT-LL-08
@@ -380,19 +382,27 @@ For step-by-step investigation workflows and exact commands, see [diagnostic met
 ### PIT-HOST-03
 **Trouble may send an error for a Write Command or commit an unhandled event**
 
-Trouble `3aa6fd27` routes Write Command and Write Request to the same
-`GattEvent::Write`. Calling `reject()` on the command can emit an illegal
-Error Response. Dropping a pending `WriteEvent` can commit it, and dropping
-a `Reply` can transmit it. An nRF capture on CH592 confirmed the sequence
-`0x52` then `0x01` with request opcode `0x52` on the earlier image.
+Trouble `3aa6fd27` checks write permission before dispatch. Allowed Write
+Commands and Write Requests reach `GattEvent::Write`. A permission failure
+produces `GattEvent::NotAllowed`. Dropping that event can send an Error
+Response even for a command. An nRF capture on CH592 showed `0x52` followed
+by `0x01` with request opcode `0x52` on the earlier image.
 
-Inspect `write.payload().incoming()` before handling a rejected write.
-Consume an unsupported command with `write.accept_unprocessed()`. For a
-request, distinguish application size policy (e.g. `0x80` for an incomplete
-whole-value update) from capacity overflow (`0x0D`). Trouble may pad short
-arrays during typed decoding, so validate the raw size first.
+Inspect `event.payload().incoming()` before dispatching the event. For an
+unsupported or denied Write Command, consume it silently with
+`drop(event.into_payload())`. The [CH592 secure example](../examples/ch592-secure/src/main.rs)
+uses this pattern for all commands it receives. If the application supports
+commands, preserve its valid write path. Within `GattEvent::Write`,
+`write.accept_unprocessed()` also consumes an unsupported command. Dropping
+a pending `WriteEvent` can commit it, and dropping a `Reply` can transmit it.
 
-Invert the old value for the negative tests. Verify a silent command on air,
-unchanged read-back and counters, then a successful full write. Use a small
-attribute to exercise ordinary overflow without triggering Prepare Write.
-See PR #106 (`b15c012`) and [DIAG-06](diagnostics.md#diag-06).
+For a Write Request, return the appropriate error. Distinguish application
+size policy (e.g. `0x80` for an incomplete whole-value update) from capacity
+overflow (`0x0D`). Validate the raw size before Trouble pads short arrays
+during typed decoding.
+
+Invert the old value for negative tests. Exercise both an unsupported
+command and a permission-denied command. Verify silence on air, unchanged
+read-back and counters, then a successful full write to a writable attribute.
+Use a small attribute to exercise ordinary overflow without triggering
+Prepare Write. See PR #106 (`b15c012`) and [DIAG-06](diagnostics.md#diag-06).
