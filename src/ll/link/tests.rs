@@ -2686,6 +2686,7 @@ fn full_dle_peripheral(encrypted: bool) -> (Harness, Encryption<Aes128>) {
     let mut h = Harness::new_at_with_features(
         u32::MAX - 500,
         Some(crate::ll::ctrl::feature_bits(&[
+            crate::ll::ctrl::FEATURE_LE_2M_PHY,
             crate::ll::ctrl::FEATURE_LE_ENCRYPTION,
             crate::ll::ctrl::FEATURE_LE_DATA_LENGTH_EXTENSION,
         ])),
@@ -2708,6 +2709,379 @@ fn full_dle_peripheral(encrypted: bool) -> (Harness, Encryption<Aes128>) {
     length.on_peer_length(params);
     h.session.apply_data_length(&mut h.host);
     (h, peer)
+}
+
+#[cfg(all(feature = "ch592", not(hci_packet_128)))]
+mod phy_dle {
+    use super::*;
+
+    fn session(encrypted: bool, time: u16) -> (Harness, Encryption<Aes128>) {
+        let (mut h, peer) = full_dle_peripheral(encrypted);
+        let data = &mut h.session.control.data_length;
+        let mut params = data.local_params();
+        params.max_tx_time = time;
+        params.max_rx_time = time;
+        data.on_peer_length(params);
+        h.session.apply_data_length(&mut h.host);
+        (h, peer)
+    }
+
+    fn indicate(h: &mut Harness, tx: u8, rx: u8) {
+        let s = &mut h.session;
+        let [lo, hi] = s.conn.event_counter().wrapping_add(1).to_le_bytes();
+        s.control
+            .on_pdu(&mut s.conn, &[0x18, rx, tx, lo, hi], LOCAL_VERSION)
+            .unwrap();
+        s.apply_data_length(&mut h.host);
+    }
+
+    fn exchange(h: &mut Harness, nesn: bool, sn: bool) {
+        h.radio.push(FakeRadio::frame(empty_with(nesn, sn)));
+        h.radio.push(FakeRadio::missed());
+        assert_eq!(h.event(FINISH), EventEnd::Continue);
+    }
+
+    // Drive the whole step, including encrypted control dispatch and prefetch.
+    fn event(h: &mut Harness, frame: Option<Vec<u8>>) {
+        let before = h.session.conn.event_counter();
+        if let Some(frame) = frame {
+            h.radio.push(FakeRadio::frame(frame));
+        }
+        h.radio.push(FakeRadio::missed());
+        for _ in 0..6 {
+            assert_eq!(h.step(FINISH), Control::Continue);
+            if h.session.conn.event_counter() != before {
+                assert_eq!(h.session.conn.event_counter(), before + 1);
+                return;
+            }
+        }
+        panic!("no event");
+    }
+
+    fn encrypted_control(
+        peer: &mut Encryption<Aes128>,
+        nesn: bool,
+        sn: bool,
+        pdu: &[u8],
+    ) -> Vec<u8> {
+        let header = peer_header(3, nesn, sn);
+        let mut wire = [0; MAX_ENCRYPTED];
+        let n = peer.encrypt(header, pdu, &mut wire).unwrap();
+        peer_frame(header, &wire[..n])
+    }
+
+    fn start_2m(received_at: u16, time: u16) -> (Harness, Encryption<Aes128>) {
+        let (mut h, mut peer) = full_dle_peripheral(true);
+        let data = &mut h.session.control.data_length;
+        let mut params = data.local_params();
+        params.max_rx_time = time;
+        params.max_tx_time = time;
+        data.on_peer_length(params);
+        data.mark_requested();
+        h.session.apply_data_length(&mut h.host);
+        let req = encrypted_control(&mut peer, false, false, &[0x16, 2, 2]);
+        event(&mut h, Some(req));
+        event(&mut h, Some(empty_with(true, true)));
+        let rsp = h.radio.sent.last().unwrap();
+        check_plain(&mut peer, rsp, 3, &[0x17, 3, 3]);
+        let ind = encrypted_control(&mut peer, false, false, &[0x18, 2, 2, 8, 0]);
+        for _ in 2..received_at {
+            event(&mut h, None);
+        }
+        event(&mut h, Some(ind));
+        for _ in received_at + 1..8 {
+            event(&mut h, None);
+        }
+        assert_eq!(h.session.conn.event_counter(), 8);
+        assert_eq!(h.session.control.phy_invalid, 0);
+        assert_eq!(h.session.conn.tx_phy(), PhyMode::Rate2m);
+        assert_eq!(h.session.conn.rx_phy(), PhyMode::Rate2m);
+        (h, peer)
+    }
+
+    #[test]
+    fn encrypted_ind_first_received_one_event_before_instant() {
+        // Miss the first five transmissions of the IND with Instant 8.
+        let (mut h, _) = start_2m(7, 1064);
+        assert_eq!(h.session.control.phy_ind_counter, 7);
+        assert_eq!(h.session.link.rx_max_payload(), 255);
+        assert_eq!(h.session.conn.rx_complete_allowance_us(), 1064);
+        event(&mut h, Some(empty_with(true, true)));
+        assert_eq!(
+            h.radio.phys.last(),
+            Some(&(PhyMode::Rate2m, PhyMode::Rate2m))
+        );
+        assert_eq!(h.host.phy_events, [(0, 2, 2)]);
+    }
+
+    fn check_plain(peer: &mut Encryption<Aes128>, frame: &[u8], llid: u8, expected: &[u8]) {
+        let mut plain = [0; MAX_PLAINTEXT];
+        assert_eq!(frame[0] & 3, llid);
+        let n = peer.decrypt(frame[0], &frame[2..], &mut plain).unwrap();
+        assert_eq!(&plain[..n], expected);
+    }
+
+    #[test]
+    fn dle_reduction_preserves_prefetched_ciphertext_and_limits_new_fragments() {
+        for time in [1064, 2120] {
+            check_prefetched_acl(time);
+        }
+    }
+
+    fn check_prefetched_acl(time: u16) {
+        let (mut h, mut peer) = start_2m(2, time);
+        let tags = [9, 10, 11].map(|serial| crate::hci::connection::test_tag(0, 1, serial));
+        let mut a = queued_data_acl(tags[0]);
+        a.len = 20;
+        let mut b = queued_data_acl(tags[1]);
+        b.len = 251;
+        b.bytes.fill(0x5a);
+        h.host.acl_tx.extend([a, b]);
+        event(&mut h, Some(empty_with(true, true)));
+        check_plain(&mut peer, h.radio.sent.last().unwrap(), 2, &a.bytes[..20]);
+
+        // NAK A while B is prefetched. The peer lowers MaxRxOctets from
+        // 251 to 150 before B gets its first transmission.
+        let mut params = h.session.control.data_length.local_params();
+        params.max_rx_time = time;
+        params.max_tx_time = time;
+        params.max_rx_octets = 150;
+        let pdu = ControlPdu::length_req(params);
+        let req = encrypted_control(&mut peer, true, false, pdu.as_bytes());
+        event(&mut h, Some(req));
+        assert_eq!(h.radio.sent.last().unwrap()[1], 24);
+        assert!(h.host.acked.is_empty());
+        assert_eq!(h.session.link.tx_max_payload(), 154);
+        assert_eq!(h.session.tx_reservation_octets(), 255);
+        let prepared = h.session.pending_enc.as_ref().unwrap().bytes;
+
+        event(&mut h, Some(empty_with(false, true)));
+        assert_eq!(h.host.acked, tags[..1]);
+        let first = h.radio.sent.last().unwrap().clone();
+        assert_eq!(&first[2..], &prepared);
+        assert_eq!(h.session.tx_reservation_octets(), 255);
+        event(&mut h, Some(empty_with(false, true)));
+        assert_eq!(h.radio.sent.last().unwrap(), &first);
+        assert_eq!(h.host.acked, tags[..1]);
+        check_plain(&mut peer, &first, 2, &b.bytes);
+
+        event(&mut h, Some(empty_with(true, false)));
+        assert_eq!(h.host.acked, tags[..2]);
+        assert_eq!(h.session.tx_reservation_octets(), 154);
+        let rsp = ControlPdu::length_rsp(h.session.control.data_length.local_params());
+        check_plain(&mut peer, h.radio.sent.last().unwrap(), 3, rsp.as_bytes());
+
+        // C is new. Split it at the reduced limit and retire its credit once.
+        let mut c = queued_data_acl(tags[2]);
+        c.len = 251;
+        h.host.acl_tx.push_back(c);
+        event(&mut h, Some(empty_with(false, true)));
+        check_plain(&mut peer, h.radio.sent.last().unwrap(), 2, &c.bytes[..150]);
+        event(&mut h, Some(empty_with(true, false)));
+        check_plain(&mut peer, h.radio.sent.last().unwrap(), 1, &c.bytes[150..]);
+        assert_eq!(h.host.acked, tags[..2]);
+        event(&mut h, Some(empty_with(false, true)));
+        assert_eq!(h.host.acked, tags);
+        assert_eq!(h.session.enc.as_ref().unwrap().tx_counter(), 6);
+        assert_eq!(peer.rx_counter(), 6);
+    }
+
+    #[test]
+    fn both_directions_change_independently_at_the_instant() {
+        for time in [1064, 2120] {
+            for encrypted in [false, true] {
+                let (mut h, _) = session(encrypted, time);
+                let full = if encrypted { 255 } else { 251 };
+                let slow = if time == 1064 { 123 } else { full };
+                let mut limits = (slow, slow);
+                for (tx, rx, next) in [
+                    (2, 2, (full, full)),
+                    (1, 1, (slow, slow)),
+                    (0, 2, (slow, full)),
+                    (2, 1, (full, slow)),
+                    (1, 0, (slow, slow)),
+                ] {
+                    indicate(&mut h, tx, rx);
+                    let s = &h.session;
+                    assert_eq!((s.link.tx_max_payload(), s.link.rx_max_payload()), limits);
+                    exchange(&mut h, false, false);
+                    let s = &h.session;
+                    assert_eq!((s.link.tx_max_payload(), s.link.rx_max_payload()), next);
+                    assert_eq!(s.conn.rx_max_payload(), next.1);
+                    let x = s.x1_snapshot();
+                    assert_eq!((x.tx_octets, x.rx_octets), next);
+                    assert_eq!((x.tx_time, x.rx_time), (time, time));
+                    assert_eq!(
+                        s.conn.rx_complete_allowance_us(),
+                        match s.conn.rx_phy() {
+                            PhyMode::Rate2m => 44 + 4 * u32::from(next.1),
+                            _ => 80 + 8 * u32::from(next.1),
+                        }
+                    );
+                    exchange(&mut h, false, false);
+                    limits = next;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn asymmetric_table_window_uses_new_rx_and_tx_times_before_dispatch() {
+        let (mut h, _) = session(false, 1064);
+        indicate(&mut h, 1, 2);
+        let mut l = SessionLink::new(h.session);
+        l.advance_one().unwrap();
+        let c = &l.session.conn;
+        assert_eq!(c.rx_max_payload(), 251);
+        assert_eq!(c.rx_complete_allowance_us(), 1048);
+        let window = l.window();
+        assert_eq!(
+            window
+                .reservation_end_us
+                .wrapping_sub(c.rx_complete_end_us()),
+            1064 + EVENT_TAIL_US
+        );
+        assert_eq!(window.min_service_us, 44 + 1064 + EVENT_TAIL_US);
+    }
+
+    #[test]
+    fn full_rx_fits_only_after_the_switch_including_mic() {
+        for encrypted in [false, true] {
+            let (mut h, mut peer) = session(encrypted, 1064);
+            let payload = [0x55; 251];
+            let header = peer_header(2, false, false);
+            let frame = if encrypted {
+                let mut wire = [0; MAX_ENCRYPTED];
+                assert_eq!(peer.encrypt(header, &payload, &mut wire).unwrap(), 255);
+                peer_frame(header, &wire)
+            } else {
+                peer_frame(header, &payload)
+            };
+            let at = h.session.conn.event_start_us();
+            assert!(!h.session.conn.on_rx_anchor(at + 1064, frame[1]));
+            indicate(&mut h, 0, 2);
+            h.radio.push(FakeRadio::missed());
+            assert_eq!(h.event(FINISH), EventEnd::Continue);
+            h.radio.push(FakeRadio::frame(frame));
+            h.radio.push(FakeRadio::missed());
+            assert_eq!(h.event(FINISH), EventEnd::Continue);
+            assert_eq!(finish_deferred(&mut h.host, &mut h.session), None);
+            assert_eq!(h.host.acl_rx, std::vec![(2, payload.to_vec())]);
+            assert_eq!(h.session.link.tx_max_payload(), 123);
+        }
+    }
+
+    #[test]
+    fn tx_limit_tracks_the_possible_phys_until_the_indication() {
+        let (mut h, _) = session(false, 1064);
+        indicate(&mut h, 2, 2);
+        exchange(&mut h, false, false);
+        exchange(&mut h, false, false);
+        for (local_tx, peer_rx, expected) in [(3, 1, 123), (3, 2, 251), (2, 3, 251)] {
+            let s = &mut h.session;
+            s.control.start_phy_request(local_tx, 2).unwrap();
+            assert_eq!(s.tx_fragment_limit(), if local_tx == 3 { 123 } else { 251 });
+            indicate(&mut h, 0, 0);
+            let s = &mut h.session;
+            assert_eq!(s.tx_fragment_limit(), 251);
+            s.control
+                .on_pdu(&mut s.conn, &[0x16, 2, peer_rx], LOCAL_VERSION)
+                .unwrap();
+            assert_eq!(s.tx_fragment_limit(), expected);
+            indicate(&mut h, 0, 0);
+            assert_eq!(h.session.tx_fragment_limit(), 251);
+        }
+        // During encryption setup RX can require a MIC before TX does.
+        h.session.rx_encrypted = true;
+        h.session.apply_data_length(&mut h.host);
+        assert_eq!(h.session.link.rx_max_payload(), 255);
+        assert_eq!(h.session.link.tx_max_payload(), 251);
+    }
+
+    #[test]
+    fn phy_changes_preserve_retries_and_credits_in_both_directions() {
+        for encrypted in [false, true] {
+            check_retry(encrypted, true);
+            check_retry(encrypted, false);
+        }
+    }
+
+    fn check_retry(encrypted: bool, downshift: bool) {
+        let (mut h, mut peer) = session(encrypted, 1064);
+        if downshift {
+            indicate(&mut h, 2, 2);
+            // Report the first Instant before receiving another IND.
+            for _ in 0..2 {
+                h.radio.push(FakeRadio::missed());
+                assert_eq!(h.event(FINISH), EventEnd::Continue);
+            }
+        }
+        let (before, after, fragments) = if downshift {
+            (PhyMode::Rate2m, PhyMode::Rate1m, 3)
+        } else {
+            (PhyMode::Rate1m, PhyMode::Rate2m, 2)
+        };
+
+        let tag = crate::hci::connection::test_tag(0, 1, 9);
+        let mut acl = queued_data_acl(tag);
+        acl.len = 251;
+        for (i, b) in acl.bytes.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let expected = acl.bytes;
+        h.host.acl_tx.push_back(acl);
+        stage_next_host_acl(&mut h.host, &mut h.session.pending_host);
+        indicate(&mut h, if downshift { 1 } else { 2 }, 0);
+        // The first attempt precedes the Instant. A duplicate causes
+        // a retry of the same payload on the new PHY.
+        let mut got = Vec::new();
+        for (i, (nesn, sn)) in [
+            (false, false),
+            (false, false),
+            (true, true),
+            (false, false),
+            (true, true),
+        ]
+        .into_iter()
+        .take(fragments + 2)
+        .enumerate()
+        {
+            assert_eq!(prefetch_encrypted(&mut h.host, &mut h.session), None);
+            exchange(&mut h, nesn, sn);
+            let frame = h.radio.sent.last().unwrap();
+            let tx = if i == 0 { before } else { after };
+            assert_eq!(h.radio.phys.last(), Some(&(tx, before)));
+            assert_eq!(h.host.acked.len(), usize::from(i == fragments + 1));
+            if i == 1 {
+                // Prefetch can change MD (bit 4) while the SN, Length,
+                // encrypted payload and MIC must survive the Instant.
+                let first = &h.radio.sent[0];
+                assert_eq!(frame[0] & !0x10, first[0] & !0x10);
+                assert_eq!(&frame[1..], &first[1..]);
+            } else if i <= fragments {
+                assert_eq!(frame[0] & 3, if i == 0 { 2 } else { 1 });
+                if downshift {
+                    assert!(frame[1] <= 123);
+                }
+                if encrypted {
+                    let mut plain = [0; 251];
+                    let n = peer.decrypt(frame[0], &frame[2..], &mut plain).unwrap();
+                    got.extend_from_slice(&plain[..n]);
+                } else {
+                    got.extend_from_slice(&frame[2..]);
+                }
+            }
+        }
+        assert_eq!(h.radio.sent[0][1], 123);
+        assert_eq!(got, expected);
+        assert_eq!(h.host.acked, [tag]);
+        if encrypted {
+            assert_eq!(
+                h.session.enc.as_ref().unwrap().tx_counter(),
+                fragments as u64
+            );
+        }
+    }
 }
 
 #[cfg(all(feature = "ch592", not(hci_packet_128)))]

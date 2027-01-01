@@ -15,7 +15,8 @@ use crate::hci::connection::{ConnectionInfo, RadioRequest, TxAcl, TxAclSlot, TxT
 use crate::hci::runner::LtkReply;
 use crate::ll::acl::{LinkSequence, RxStatus};
 use crate::ll::conn::{
-    validate_instant, ChannelSelectionAlgorithm, ConnError, ConnectParams, PeripheralConnection,
+    phy_octet_us, phy_overhead_us, validate_instant, ChannelSelectionAlgorithm, ConnError,
+    ConnectParams, PeripheralConnection,
 };
 use crate::ll::ctrl::{
     termination_reason, ConnParamParams, ControlAction, ControlPdu, ControlState, EncReq,
@@ -635,19 +636,17 @@ impl<E: AesEngine> SessionLink<E> {
 impl<E: AesEngine> ScheduledLink for SessionLink<E> {
     fn window(&self) -> LinkWindow {
         let conn = &self.session.conn;
-        // One bounded exchange: RX the largest accepted PDU, then TX one frame
-        // of the same size. `step` is handed `hard_end_us` as its budget, so
-        // the event cannot outlive this reservation.
-        let air = conn.rx_complete_allowance_us();
+        let tx_air = phy_overhead_us(conn.tx_phy())
+            + u32::from(self.session.tx_reservation_octets()) * phy_octet_us(conn.tx_phy());
         let (deadline_us, deadline_cause) = self.session.event_deadline();
         LinkWindow {
             prepare_us: conn.rx_start_us().wrapping_sub(ARM_LEAD_US),
             latest_start_us: conn.event_start_us(),
             reservation_end_us: conn
                 .rx_complete_end_us()
-                .wrapping_add(air)
+                .wrapping_add(tx_air)
                 .wrapping_add(EVENT_TAIL_US),
-            min_service_us: air + 80 + EVENT_TAIL_US,
+            min_service_us: phy_overhead_us(conn.rx_phy()) + tx_air + EVENT_TAIL_US,
             deadline_us,
             deadline_cause,
             deadline_reason: deadline_cause.default_reason(),
@@ -658,7 +657,7 @@ impl<E: AesEngine> ScheduledLink for SessionLink<E> {
     }
 
     fn advance_one(&mut self) -> Result<(), ConnError> {
-        self.session.conn.next_event()?;
+        self.session.advance_event()?;
         self.session.report_update_instant();
         Ok(())
     }
@@ -1069,13 +1068,53 @@ impl<E: AesEngine> Session<E> {
             .start_termination(now, self.conn.params.timeout);
     }
 
-    /// Copy negotiated DLE limits into the link, the RX window and the Host.
-    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
-    fn apply_data_length<H: LinkHost>(&mut self, host: &mut H) {
-        let tx = self.control.data_length.tx_octets(self.enc_active);
-        let rx = self.control.data_length.rx_octets(self.rx_encrypted);
+    /// Refresh at the Instant, before the scheduler computes the next
+    /// reservation or the idle loop prepares another encrypted fragment.
+    fn advance_event(&mut self) -> Result<(), ConnError> {
+        let before = (self.conn.tx_phy(), self.conn.rx_phy());
+        self.conn.next_event()?;
+        if before != (self.conn.tx_phy(), self.conn.rx_phy()) {
+            self.refresh_payload_limits();
+        }
+        Ok(())
+    }
+
+    fn refresh_payload_limits(&mut self) {
+        let data = &self.control.data_length;
+        let tx = data.tx_octets_on(self.conn.tx_phy(), self.enc_active);
+        let rx = data.rx_octets_on(self.conn.rx_phy(), self.rx_encrypted);
         self.link.set_max_payloads(tx, rx);
         self.conn.set_rx_max_payload(rx);
+    }
+
+    /// After a DLE reduction, reserve enough airtime for either a retry or
+    /// the prefetched ciphertext that can follow an ACK.
+    fn tx_reservation_octets(&self) -> u16 {
+        let prefetched = self.pending_enc.as_ref().map_or(0, |tx| u16::from(tx.len));
+        self.link
+            .tx_max_payload()
+            .max(self.link.outstanding_len())
+            .max(prefetched)
+    }
+
+    /// Core 5.4 Vol 6 Part B §5.1.10.1. A new fragment must also fit
+    /// a possible slower TX PHY. Apply this before encryption or assigning
+    /// an SN. Retries retain their SN, payload and encryption counter.
+    // Keep the calculation out of the SRAM-resident fragment queue on small chips.
+    #[cfg_attr(small_ram_highcode, inline(never))]
+    fn tx_fragment_limit(&self) -> u16 {
+        let active = self.link.tx_max_payload();
+        if self.control.may_switch_tx_to_1m() {
+            active.min(self.control.data_length.tx_octets(self.enc_active))
+        } else {
+            active
+        }
+    }
+
+    /// Report the negotiated octet and time fields to the Host.
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    fn apply_data_length<H: LinkHost>(&mut self, host: &mut H) {
+        self.refresh_payload_limits();
         let data = &self.control.data_length;
         let reported = (
             data.tx_payload(),
@@ -1154,8 +1193,8 @@ impl<E: AesEngine> Session<E> {
             length_rsp_rx: self.length_rsp_rx,
             length_req_tx: self.length_req_tx,
             length_rsp_tx: self.length_rsp_tx,
-            tx_octets: data_length.tx_octets(self.enc_active),
-            rx_octets: data_length.rx_octets(self.rx_encrypted),
+            tx_octets: self.link.tx_max_payload(),
+            rx_octets: self.link.rx_max_payload(),
             tx_time: data_length.tx_time_us(),
             rx_time: data_length.rx_time_us(),
             max_tx_pdu: self.max_tx_pdu,
@@ -2005,8 +2044,8 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                 if let Some(tx) = s.pending_enc.as_ref() {
                     let terminate = tx.terminate;
                     s.link
-                        .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
-                        .unwrap();
+                        .queue_prefetched(tx.llid, &tx.bytes[..usize::from(tx.len)])
+                        .expect("prefetched PDU fits link storage");
                     s.acl_tag = tx.tag;
                     s.pending_enc = None;
                     if let Some(reason) = terminate {
@@ -2200,10 +2239,18 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     // `LL_CHANNEL_MAP_IND`) against the reception `event_counter` before
     // `next_event()` advances it or a skipped-event loop runs.
     drain_deferred_instant_control(host, s, clock.now_us());
+    // An encrypted control can carry an Instant in the very next event.
+    // Authenticate and dispatch it after the last response, while the
+    // counter still identifies the event that received it.
+    if s.deferred_rx.pending && s.deferred_rx.header & 3 == 3 {
+        if let Some(reason) = finish_deferred(host, s) {
+            return EventEnd::Close(reason);
+        }
+    }
     // The scheduler table owns advancement in `AdvanceOwner::Table` mode and
     // runs the same update-instant bookkeeping in `advance_one`.
     if s.advance_owner == AdvanceOwner::SelfRun {
-        if s.conn.next_event().is_err() {
+        if s.advance_event().is_err() {
             return EventEnd::Close(0x28);
         }
         s.report_update_instant();
@@ -2240,7 +2287,7 @@ fn queue_next_host_fragment<H: LinkHost, E: AesEngine>(host: &mut H, s: &mut Ses
     if !s.pending_host.is_active() {
         return;
     }
-    let max = usize::from(s.link.tx_max_payload());
+    let max = usize::from(s.tx_fragment_limit());
     let done = {
         let host_pdu = s.pending_host.as_mut().unwrap();
         let remaining = host_pdu.acl.len - host_pdu.offset;
@@ -2620,6 +2667,7 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         return None;
     }
     s.absorb_host_disconnect(host, 0);
+    let max_plain = usize::from(s.tx_fragment_limit()).saturating_sub(BLE_MIC_LEN);
     let enc = s.enc.as_mut()?;
     {
         let mut out = [0u8; MAX_ENCRYPTED];
@@ -2662,8 +2710,6 @@ pub fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     }
     if s.pending_enc.is_none() {
         stage_next_host_acl(host, &mut s.pending_host);
-        // The MIC lives inside the negotiated on-air limit.
-        let max_plain = usize::from(s.link.tx_max_payload()).saturating_sub(BLE_MIC_LEN);
         let prepared = if let Some(host_pdu) = s.pending_host.as_mut() {
             let remaining = host_pdu.acl.len - host_pdu.offset;
             let n = remaining.min(max_plain);
@@ -3029,7 +3075,7 @@ unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Instan
     while s.advance_owner == AdvanceOwner::SelfRun
         && reached(clock.now_us().wrapping_sub(2_000), prepare)
     {
-        if s.conn.next_event().is_err() {
+        if s.advance_event().is_err() {
             break;
         }
         host.diag_skipped_event();
