@@ -4262,6 +4262,7 @@ fn central_start_procedure_encrypts_the_link_and_carries_data() {
     assert_eq!(peer.decrypt(0x03, &sent[2..], &mut plain).unwrap(), 1);
     assert_eq!(plain[0], 0x06);
     assert!(h.link.encrypted());
+    assert_eq!(h.link.procedure_deadline_us(), None);
     assert_eq!(h.host.enc_changes, std::vec![(1, 0, 1)]);
     assert_eq!(h.host.sec[SEC_ENC_REQ], 1);
     assert_eq!(h.host.sec[SEC_ENC_RSP], 1);
@@ -4575,9 +4576,8 @@ fn central_answers_an_encrypted_peer_parameters_request_with_an_update_ind() {
     );
 }
 
-/// Run the scripted start procedure to `Encryption Change` and hand back the
-/// peer cipher for decoding what the link sends next.
-fn establish_encryption(h: &mut CentralHarness) -> Encryption<Aes128> {
+/// Stop just before the Central queues its encrypted LL_START_ENC_RSP.
+fn central_ready_for_start_rsp(h: &mut CentralHarness) -> Encryption<Aes128> {
     const LTK: [u8; 16] = [
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
         0x0f,
@@ -4591,6 +4591,7 @@ fn establish_encryption(h: &mut CentralHarness) -> Encryption<Aes128> {
     h.host.enable_request = Some(enable_request());
     h.complete();
     assert_eq!(h.exchange(1, &[]), Control::Continue);
+    let initial_deadline = h.link.procedure_deadline_us().unwrap();
     h.complete();
     let mut enc_rsp = std::vec![0x04];
     enc_rsp.extend_from_slice(&SKDS);
@@ -4604,6 +4605,7 @@ fn establish_encryption(h: &mut CentralHarness) -> Encryption<Aes128> {
     assert_eq!(h.exchange(1, &[]), Control::Continue);
     h.complete();
     assert_eq!(h.exchange(3, &[0x05]), Control::Continue);
+    assert_eq!(h.link.procedure_deadline_us(), Some(initial_deadline));
 
     let session = SessionKey::from_parts(&LTK, &skdm, &SKDS, &ivm, &IVS);
     let mut peer = Encryption::new(
@@ -4613,6 +4615,12 @@ fn establish_encryption(h: &mut CentralHarness) -> Encryption<Aes128> {
     );
     peer.enable_tx();
     peer.enable_rx();
+    peer
+}
+
+/// Complete the start procedure and hand back the peer cipher.
+fn establish_encryption(h: &mut CentralHarness) -> Encryption<Aes128> {
+    let mut peer = central_ready_for_start_rsp(h);
     let mut wire = [0u8; MAX_ENCRYPTED];
     let len = peer.encrypt(0x03, &[0x06], &mut wire).unwrap();
     let start_rsp = wire[..len].to_vec();
@@ -4737,6 +4745,7 @@ fn central_peer_reject_reports_failure_without_encrypting() {
     h.complete();
     assert_eq!(h.exchange(3, &[0x0d, 0x06]), Control::Continue);
     assert_eq!(h.host.enc_changes, std::vec![(1, 0x06, 0)]);
+    assert_eq!(h.link.procedure_deadline_us(), None);
     assert!(!h.link.encrypted());
 }
 
@@ -5950,4 +5959,297 @@ fn passive_window_reports_and_stops_without_initiating() {
     assert_eq!(rssi, 0);
     assert_eq!(h.radio.stops.get(), 1);
     assert!(h.radio.sent.is_empty());
+}
+
+// Each new poll acknowledges the previous response. A step can stop at
+// the idle-gap boundary, so keep stepping until this event runs or closes.
+fn peripheral_poll(h: &mut Harness, control: Option<&[u8]>) -> Control {
+    let sent = h.radio.sent.len();
+    let bit = sent % 2 != 0;
+    let frame = match control {
+        Some(payload) => peer_frame(peer_header(3, bit, bit), payload),
+        None => empty_with(bit, bit),
+    };
+    h.radio.push(FakeRadio::frame(frame));
+    h.radio.push(FakeRadio::missed());
+    for _ in 0..6 {
+        let result = h.step(FINISH);
+        if result != Control::Continue {
+            return result;
+        }
+        if h.radio.sent.len() > sent {
+            assert_eq!(h.radio.sent[sent][0] & 8 != 0, bit);
+            return result;
+        }
+    }
+    panic!("no response to poll");
+}
+
+#[test]
+fn peripheral_procedure_timeout_despite_empty_polls() {
+    for opcode in [0x0e, 0x14] {
+        let mut h = Harness::new();
+        if opcode == 0x14 {
+            h.host.length_requests.push_back((251, 2120));
+        }
+        assert_eq!(peripheral_poll(&mut h, None), Control::Continue);
+        assert_eq!(peripheral_poll(&mut h, None), Control::Continue);
+        assert_eq!(h.radio.sent[1][2], opcode);
+        let end = h.session.control.procedure_deadline_us().unwrap();
+        assert_eq!(end, h.radio.last_end.unwrap() + 40_000_000);
+        for _ in 0..1500 {
+            if peripheral_poll(&mut h, None) != Control::Continue {
+                break;
+            }
+        }
+        assert_eq!(h.host.closes, [0x22]);
+        assert!(h.clock.now().wrapping_sub(end) < 100);
+        assert_eq!(h.host.stats[STAT_SUPERVISION], 0);
+        assert_eq!(h.host.stats[STAT_TERMINATION_EXPIRED], 0);
+    }
+}
+
+#[test]
+fn central_procedure_timeout_despite_empty_polls() {
+    for opcode in [0x08, 0x14, 0x03] {
+        let mut h = CentralHarness::new_encrypted_at(0);
+        h.host.feature_request_allowed = opcode == 0x08;
+        if opcode == 0x14 {
+            h.host.length_requests.push_back((251, 2120));
+        }
+        h.advance_to(h.prepare());
+        assert_eq!(h.exchange(1, &[]), Control::Continue);
+        if opcode == 0x03 {
+            h.host.enable_request = Some(enable_request());
+        }
+        let mut sent = None;
+        for _ in 0..1500 {
+            let window = h.link.window();
+            if window.deadline_cause == CloseCause::ProcedureTimeout {
+                let end = window.deadline_us;
+                assert_eq!(h.link.procedure_deadline_us(), Some(end));
+                assert!(h.link.expiry(end.wrapping_sub(1)).is_none());
+                assert_eq!(h.link.expiry(end).unwrap().reason, 0x22);
+            }
+            h.complete();
+            match h.exchange(1, &[]) {
+                Control::Continue => {}
+                Control::Closed(0x22) => break,
+                other => panic!("unexpected {other:?}"),
+            }
+            let frame = h.radio.sent.last().unwrap();
+            if frame[0] & 3 == 3 {
+                assert_eq!(frame[2], opcode);
+                assert!(sent.replace(h.clock.now()).is_none());
+            }
+        }
+        assert_eq!(h.host.closes, [0x22]);
+        let elapsed = h.clock.now().wrapping_sub(sent.unwrap());
+        assert!((39_969_000..40_031_000).contains(&elapsed), "{elapsed}");
+        assert_eq!(h.host.stats[STAT_SUPERVISION], 0);
+        assert_eq!(h.host.stats[STAT_TERMINATION_EXPIRED], 0);
+    }
+}
+
+#[test]
+fn procedure_expiry_at_clock_wrap_and_reconnect() {
+    // Make T_PRT land exactly on zero. A valid anchor near the deadline
+    // keeps supervision alive and exercises the table's wrap-safe comparison.
+    let start = 0u32.wrapping_sub(40_000_000);
+    let mut h = Harness::new_at(start);
+    h.session.control.control_queued(0x0e, start);
+    h.session.conn = PeripheralConnection::new(params(), u32::MAX - 10_000, false);
+    assert!(h.session.conn.on_rx_anchor(u32::MAX - 5_000, 0));
+    let link = SessionLink::new(h.session);
+    assert_eq!(link.window().deadline_cause, CloseCause::ProcedureTimeout);
+    assert!(link.expiry(u32::MAX).is_none());
+    assert_eq!(link.expiry(0).unwrap().reason, 0x22);
+    h.session = link.session;
+    h.clock.now.set(0);
+    h.radio.stop_ok = false;
+    assert_eq!(h.step(FINISH), Control::StopTimeout);
+    assert!(h.host.closes.is_empty());
+    h.radio.stop_ok = true;
+    assert_eq!(h.step(FINISH), Control::Closed(0x22));
+    assert_eq!(h.host.closes, [0x22]);
+
+    let now = h.clock.now();
+    h.session = Session::new(
+        params(),
+        false,
+        now + CONNECT_END,
+        now,
+        [0; 12],
+        h.host.features,
+    );
+    h.radio.push(FakeRadio::frame(empty_pdu()));
+    h.radio.push(FakeRadio::missed());
+    assert_eq!(h.event(FINISH), EventEnd::Continue);
+    assert_eq!(h.session.event_deadline().1, CloseCause::SupervisionTimeout);
+    assert!(h.host.connected);
+}
+
+fn peripheral_awaiting_start_rsp() -> Harness {
+    let mut h = Harness::new_with_features(crate::ll::ctrl::feature_bits(&[
+        crate::ll::ctrl::FEATURE_LE_ENCRYPTION,
+    ]));
+    h.host.feature_request_allowed = false;
+    let mut req = [0; 23];
+    req[0] = 0x03;
+    assert_eq!(peripheral_poll(&mut h, Some(&req)), Control::Continue);
+    let mut deadline = h.session.control.procedure_deadline_us().unwrap();
+    for expected in [0x04, 0x05] {
+        for _ in 0..4 {
+            assert_eq!(peripheral_poll(&mut h, None), Control::Continue);
+            if h.radio.sent.last().unwrap()[0] & 3 == 3 {
+                break;
+            }
+        }
+        assert_eq!(h.radio.sent.last().unwrap()[2], expected);
+        let next = h.session.control.procedure_deadline_us().unwrap();
+        assert_eq!(next, h.radio.last_end.unwrap() + 40_000_000);
+        assert!(next > deadline);
+        deadline = next;
+        if expected == 0x04 {
+            h.host.ltk_reply = Some(LtkReply::Key([0x55; 16]));
+        }
+    }
+    h
+}
+
+#[test]
+fn peripheral_encryption_wait_restarts_on_each_fresh_control() {
+    let mut h = peripheral_awaiting_start_rsp();
+    let end = h.session.control.procedure_deadline_us().unwrap();
+    for _ in 0..1500 {
+        if peripheral_poll(&mut h, None) != Control::Continue {
+            break;
+        }
+    }
+    assert_eq!(h.host.closes, [0x22]);
+    assert!(h.clock.now().wrapping_sub(end) < 100);
+}
+
+#[test]
+fn peripheral_authenticated_start_rsp_stops_the_timer() {
+    let mut h = peripheral_awaiting_start_rsp();
+    let key = SessionKey::from_parts(&[0x55; 16], &[0; 8], &[0x11; 8], &[0; 4], &[0x11; 4]);
+    let engine = Aes128::new(key.key());
+    let mut peer = Encryption::new(key, EncRole::Central, engine);
+    peer.enable_tx();
+    let mut wire = [0; MAX_ENCRYPTED];
+    let len = peer.encrypt(3, &[0x06], &mut wire).unwrap();
+    assert_eq!(
+        peripheral_poll(&mut h, Some(&wire[..len])),
+        Control::Continue
+    );
+    assert_eq!(h.session.control.procedure_deadline_us(), None);
+    assert_eq!(peripheral_poll(&mut h, None), Control::Continue);
+    assert!(h.session.enc_active);
+    assert_eq!(h.session.control.procedure_deadline_us(), None);
+}
+
+#[test]
+fn peripheral_feature_response_must_arrive_before_the_deadline() {
+    fn receive(end: Option<u32>) -> (EventEnd, Harness) {
+        let mut h = Harness::new();
+        if let Some(at) = end {
+            h.session
+                .control
+                .control_queued(0x0e, at.wrapping_sub(40_000_000));
+        }
+        let rsp = ControlPdu::feature_rsp([0; 8]);
+        h.radio
+            .push(FakeRadio::frame(peer_frame(3, rsp.as_bytes())));
+        h.radio.push(FakeRadio::missed());
+        (h.event(FINISH), h)
+    }
+    // Calibrate the simulated packet end. Parsing runs after the empty ACK.
+    let end = receive(None).1.radio.last_end.unwrap();
+    let (result, h) = receive(Some(end + 1));
+    assert_eq!(result, EventEnd::Continue);
+    assert_eq!(h.session.control.procedure_deadline_us(), None);
+    assert_eq!(receive(Some(end)).0, EventEnd::Close(0x22));
+}
+
+#[test]
+fn peripheral_dle_response_cancels_timeout_after_a_retry() {
+    let mut h = Harness::new();
+    let req = h.session.control.length_request();
+    h.session.push_control(req);
+    let rsp = ControlPdu::length_rsp(h.session.control.data_length.local_params());
+    let mut exchange = |frame| {
+        h.radio.push(FakeRadio::frame(frame));
+        h.radio.push(FakeRadio::missed());
+        assert_eq!(h.event(FINISH), EventEnd::Continue);
+        h.session.control.procedure_deadline_us()
+    };
+    let at = exchange(empty_pdu()).unwrap();
+    // Duplicate SN and unchanged NESN force retransmission.
+    assert_eq!(exchange(empty_pdu()), Some(at));
+    assert_eq!(exchange(peer_frame(0x0f, rsp.as_bytes())), None);
+    assert!(!h.session.control.data_length.awaiting_rsp());
+    assert!(h.session.control.data_length.negotiated());
+}
+
+#[test]
+fn central_encrypted_dle_arms_on_queue_and_stops_on_authenticated_response() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let mut peer = establish_encryption(&mut h);
+    h.host.length_requests.push_back((64, 1000));
+    for _ in 0..2 {
+        h.complete();
+        assert!(exchange_plain(&mut h, &mut peer).is_empty());
+        assert_eq!(h.link.procedure_deadline_us(), None);
+    }
+    h.complete();
+    let mut req = exchange_plain(&mut h, &mut peer);
+    assert_eq!(req[0], 0x14);
+    assert!(h.link.procedure_deadline_us().is_some());
+    req[0] = 0x15;
+    let mut wire = [0; MAX_ENCRYPTED];
+    let len = peer.encrypt(3, &req, &mut wire).unwrap();
+    h.complete();
+    assert_eq!(h.exchange(3, &wire[..len]), Control::Continue);
+    assert_eq!(h.link.procedure_deadline_us(), None);
+}
+
+#[test]
+fn central_procedure_timeout_waits_for_the_final_encrypted_response() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    let mut peer = central_ready_for_start_rsp(&mut h);
+    let initial = h.link.procedure_deadline_us().unwrap();
+    h.complete();
+    assert_eq!(exchange_plain(&mut h, &mut peer), [0x06]);
+    let restarted = h.link.procedure_deadline_us().unwrap();
+    assert!(restarted > initial);
+    for _ in 0..1500 {
+        h.complete();
+        if h.exchange(1, &[]) != Control::Continue {
+            break;
+        }
+        assert_eq!(h.link.procedure_deadline_us(), Some(restarted));
+    }
+    assert_eq!(h.host.closes, [0x22]);
+    assert!(h.clock.now().wrapping_sub(restarted) < 30_000);
+    assert!(h.host.enc_changes.is_empty());
+}
+
+#[test]
+fn central_unknown_encryption_request_releases_the_procedure() {
+    let mut h = CentralHarness::new_encrypted_at(0);
+    h.host.feature_request_allowed = false;
+    h.advance_to(h.prepare());
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    h.host.enable_request = Some(enable_request());
+    h.complete();
+    assert_eq!(h.exchange(1, &[]), Control::Continue);
+    let deadline = h.link.procedure_deadline_us().unwrap();
+    h.complete();
+    assert_eq!(h.exchange(3, &[0x07, 0x14]), Control::Continue);
+    assert_eq!(h.link.procedure_deadline_us(), Some(deadline));
+    h.complete();
+    assert_eq!(h.exchange(3, &[0x07, 0x03]), Control::Continue);
+    assert_eq!(h.link.procedure_deadline_us(), None);
+    assert_eq!(h.host.enc_changes, [(1, 0x1a, 0)]);
 }

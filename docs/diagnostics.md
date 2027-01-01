@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T09:57:40+08:00"
-updated_at: "2027-01-01T22:02:45+08:00"
+updated_at: "2027-01-01T23:02:50+08:00"
 ---
 
 # Core Diagnostic & Verification Methods
@@ -169,6 +169,22 @@ For known failure modes and fixes indexed by symptom, see [engineering pitfalls]
 2. **Supervision timeout**. Establish a link, then stop peer traffic. When supervision expires first, expect one disconnect with `0x08`. Check advertising recovery separately if the application enables it.
 3. **Unacknowledged local termination**. Queue `LL_TERMINATE_IND` and withhold its ACK. Expect `0x22` if `T_terminate` expires before or at the supervision deadline. If supervision expires first on an established link, expect `0x08`.
 4. **Unconfirmed RF stop**. In the [link tests](../src/ll/link/tests.rs), force a close with `FakeRadio.stop_ok = false`. Expect `Control::StopTimeout` with no disconnect, radio rearm or advertising restart. Set `stop_ok = true` and retry. Verify exactly one close after the radio confirms idle.
+5. **LL response timeout**. Run `cargo test --locked --lib --features ch585,controller procedure_timeout`. Keep acknowledging packets with valid Empty PDUs while withholding the required control response. Expect one HCI Disconnection Complete with reason `0x22` at 40 s, with no local `LL_TERMINATE_IND`. Verify that a new connection has no pending deadline.
+
+### Procedure timing
+
+[Core 5.4 Vol 6 Part B §§5.1–5.2](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/low-energy-controller/link-layer-specification.html) defines the procedure response timer (`T_PRT`). Both roles use the [same per-link state](../src/ll/ctrl.rs). A fresh LL control PDU queued for transmission restarts a running timer. Repeated TX attempts, ACKs, received Empty PDUs and Host queue activity leave it unchanged. For encrypted TX, track the plaintext opcode through prefetch and start timing when the frame enters the TX sequence.
+
+| Exchange | Start or restart | Completion |
+|---|---|---|
+| Feature exchange | Queue `LL_FEATURE_REQ` (Central) or `LL_PERIPHERAL_FEATURE_REQ` (Peripheral) | Receive `LL_FEATURE_RSP`. A crossed feature request does not satisfy the local request. |
+| Data length update | Queue `LL_LENGTH_REQ` in either role | Receive a valid `LL_LENGTH_RSP`. A peer request updates limits separately. |
+| Encryption start, Central | Queue `LL_ENC_REQ`, then restart when queuing the encrypted `LL_START_ENC_RSP` | Authenticate the Peripheral's `LL_START_ENC_RSP` or receive a matching rejection. `LL_ENC_RSP` alone leaves the timer running. |
+| Encryption start, Peripheral | Accept `LL_ENC_REQ`, restart on queuing `LL_ENC_RSP` and `LL_START_ENC_REQ` | Authenticate the Central's `LL_START_ENC_RSP`. A missing-key rejection waits for its ACK. |
+
+A matching `LL_UNKNOWN_RSP` ends the unsupported procedure. A response sent to a peer's feature or length request does not start a new wait. Connection Update and Channel Map Update are exempt. The Peripheral stops waiting for a PHY update on a valid `LL_PHY_UPDATE_IND`, even if its Instant is later. The Host's 30 s connection-parameter request limit is separate from `T_PRT`.
+
+Compare the earliest deadline across supervision, `T_terminate` and `T_PRT` using wrapping microsecond arithmetic. In the scheduler, `CloseCause::ProcedureTimeout` distinguishes a missing control response from an unacknowledged local termination. Both yield [LL Response Timeout (0x22)](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/architecture,-mixing,-and-conventions/controller-error-codes.html).
 
 The [link layer](../src/ll/link.rs) can report `0x1f` for an HCI bridge failure. Keep that fault separate from the timeout and RF stop cases.
 

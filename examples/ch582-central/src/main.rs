@@ -593,15 +593,21 @@ impl Session {
         }
     }
 
+    fn deadline(&self) -> (u32, wchble::ll::sched::CloseCause) {
+        self.control
+            .link_deadline(self.conn.supervision_deadline_us(), self.conn.established())
+    }
+
     fn expiration(&self, now: u32) -> Option<u8> {
-        if self.control.termination_expired(now) {
-            return Some(0x08);
+        let (at, cause) = self.deadline();
+        if !reached(now, at) {
+            return None;
         }
-        if self.conn.supervision_expired(now) {
+        let reason = cause.default_reason();
+        if matches!(reason, 0x08 | 0x3e) {
             inc(31);
-            return Some(if self.conn.established() { 0x08 } else { 0x3e });
         }
-        None
+        Some(reason)
     }
 
     fn request_terminate(&mut self, reason: u8, now: u32) {
@@ -683,7 +689,7 @@ fn queue_next_host_fragment(bridge: &mut ConnectionBridge, s: &mut Session) -> b
 /// Ask for DLE once features are known and the link is otherwise idle.
 /// Encryption is not driven in this example, so an idle link is enough.
 fn service_dle(soft: &mut SoftRunner, s: &mut Session) -> Option<u8> {
-    if !s.conn.established() || !s.link_idle() {
+    if !s.conn.established() || !s.link_idle() || s.control.procedure_deadline_us().is_some() {
         return None;
     }
     if let Some((octets, time)) = soft.take_data_length_request() {
@@ -742,13 +748,7 @@ fn connection_event(
         event_start,
         event_start.wrapping_sub(entry_now),
     );
-    let mut expires = earlier(
-        event_limit,
-        earlier(finish, s.conn.supervision_deadline_us()),
-    );
-    if let Some(end) = s.control.termination_deadline_us() {
-        expires = earlier(expires, end);
-    }
+    let expires = earlier(event_limit, earlier(finish, s.deadline().0));
     let deadline = event_start.wrapping_sub(EVENT_TX_LEAD_US);
     let now = clock.now_us();
     if reached(now, deadline) {
@@ -764,6 +764,7 @@ fn connection_event(
     if !retry {
         if let Some(pdu) = s.pending_control.pop_front() {
             s.link.queue(3, pdu.payload()).unwrap();
+            s.control.control_queued(pdu.payload()[0], clock.now_us());
         } else if let Some(reason) = s.terminate_requested.take() {
             s.link.queue(3, &[2, reason]).unwrap();
             s.terminating = Some(reason);
@@ -1302,10 +1303,7 @@ fn main() -> ! {
             }
             let prepare = s.conn.event_start_us().wrapping_sub(EVENT_TX_LEAD_US + 100);
             if reason.is_none() && !reached(clock.now_us().wrapping_add(2000), prepare) {
-                let mut until = earlier(prepare, earlier(finish, s.conn.supervision_deadline_us()));
-                if let Some(end) = s.control.termination_deadline_us() {
-                    until = earlier(until, end);
-                }
+                let until = earlier(prepare, earlier(finish, s.deadline().0));
                 idle(&mut soft, app.as_mut(), &app_stats, &clock, until);
                 continue;
             }

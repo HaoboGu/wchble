@@ -27,11 +27,10 @@ use super::{
     RxResult, LOCAL_VERSION, SEC_ACTIVE, SEC_ENCRYPTED_RX, SEC_ENCRYPTED_TX, SEC_ENC_REQ,
     SEC_ENC_RSP, SEC_LTK_REPLY, SEC_LTK_REQUEST, SEC_MIC_FAILURE, SEC_PREPARED, SEC_START_REQ,
     SEC_START_RSP, STAT_ACCEPTED, STAT_BRIDGE_FAIL, STAT_CHANNEL, STAT_CLOSE_REASON,
-    STAT_CONNECT_FAIL, STAT_CONTROL_RX, STAT_DUPLICATE, STAT_EMPTY_EVENTS, STAT_EVENTS,
-    STAT_EVENT_NO, STAT_FIRST_ANCHOR, STAT_FIRST_ANCHOR_US, STAT_INVALID_PDU, STAT_LAST_CONTROL,
-    STAT_LAST_HEADER, STAT_LAST_LEN, STAT_MAX_CONNECTION_US, STAT_RETRANSMIT, STAT_RX_BACKPRESSURE,
-    STAT_RX_PDUS, STAT_SUPERVISION, STAT_TERMINATED_ACK, STAT_TERMINATION_EXPIRED, STAT_TX_ERR,
-    STAT_TX_LATE, STAT_TX_OK,
+    STAT_CONTROL_RX, STAT_DUPLICATE, STAT_EMPTY_EVENTS, STAT_EVENTS, STAT_EVENT_NO,
+    STAT_FIRST_ANCHOR, STAT_FIRST_ANCHOR_US, STAT_INVALID_PDU, STAT_LAST_CONTROL, STAT_LAST_HEADER,
+    STAT_LAST_LEN, STAT_MAX_CONNECTION_US, STAT_RETRANSMIT, STAT_RX_BACKPRESSURE, STAT_RX_PDUS,
+    STAT_TERMINATED_ACK, STAT_TX_ERR, STAT_TX_LATE, STAT_TX_OK,
 };
 
 /// Trace after a successful local terminate TX and its RX window. The time
@@ -200,23 +199,7 @@ impl<E: AesEngine> CentralLink<E> {
     }
 
     fn expiration<H: LinkHost>(&mut self, host: &mut H, now: u32) -> Option<u8> {
-        let supervision = self.conn.supervision_deadline_us();
-        let terminate = self.control.terminate_first_deadline_us(supervision);
-        if terminate.is_some_and(|at| time_reached(now, at)) {
-            host.stat_inc(STAT_TERMINATION_EXPIRED);
-            // No ACK for LL_TERMINATE_IND: the peer's receipt is unconfirmed.
-            return Some(0x22);
-        }
-        if self.conn.supervision_expired(now) {
-            let established = self.conn.established();
-            host.stat_inc(if established {
-                STAT_SUPERVISION
-            } else {
-                STAT_CONNECT_FAIL
-            });
-            return Some(if established { 0x08 } else { 0x3e });
-        }
-        None
+        super::expired_reason(host, now, self.event_deadline())
     }
 
     /// Ask for LL_TERMINATE_IND. T_terminate starts when the PDU is queued,
@@ -287,6 +270,11 @@ impl<E: AesEngine> CentralLink<E> {
     }
 
     #[cfg(test)]
+    pub(super) fn procedure_deadline_us(&self) -> Option<u32> {
+        self.control.procedure_deadline_us()
+    }
+
+    #[cfg(test)]
     pub(super) fn termination_deadline_us(&self) -> Option<u32> {
         self.control.termination_deadline_us()
     }
@@ -300,12 +288,8 @@ impl<E: AesEngine> CentralLink<E> {
 
     /// Hard deadline of the next event, with the cause the table reports.
     fn event_deadline(&self) -> (u32, CloseCause) {
-        let supervision = self.conn.supervision_deadline_us();
-        match self.control.terminate_first_deadline_us(supervision) {
-            Some(at) => (at, CloseCause::Termination),
-            None if self.conn.established() => (supervision, CloseCause::SupervisionTimeout),
-            None => (supervision, CloseCause::EstablishmentTimeout),
-        }
+        self.control
+            .link_deadline(self.conn.supervision_deadline_us(), self.conn.established())
     }
 
     /// Copy negotiated DLE limits into the link, the RX window and the Host.
@@ -360,6 +344,7 @@ impl<E: AesEngine> CentralLink<E> {
             && self.terminating.is_none()
             && self.pending_enc_tx.is_none()
             && !self.deferred_rx.pending
+            && self.control.procedure_deadline_us().is_none()
             && !self.start.owns_link()
             && !self.link.has_outstanding()
     }
@@ -520,6 +505,7 @@ pub(super) fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         return None;
     };
     let mut out = [0u8; MAX_ENCRYPTED];
+    let mut opcode = None;
     let staged = if let Some(reason) = l.terminate_requested.take() {
         // The CCM counter advances now, so the reason is final.
         l.terminate_frozen = true;
@@ -527,6 +513,7 @@ pub(super) fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
         enc.encrypt(3, &[2, reason], &mut out)
             .map(|len| (3, len, None, Some(reason)))
     } else if let Some(pdu) = pop_control_slot(&mut l.pending_control) {
+        opcode = Some(pdu.payload()[0]);
         enc.encrypt(3, pdu.payload(), &mut out)
             .map(|len| (3, len, None, None))
     } else if let Some((bytes, len)) = stage_update(
@@ -587,6 +574,7 @@ pub(super) fn prefetch_encrypted<E: AesEngine, H: LinkHost<Aes = E>>(
     let mut bytes = [0u8; MAX_ENCRYPTED];
     bytes[..len].copy_from_slice(&out[..len]);
     l.pending_enc_tx = Some(EncTx {
+        opcode,
         llid,
         bytes,
         len: len as u8,
@@ -669,6 +657,7 @@ fn finish_deferred<E: AesEngine, H: LinkHost<Aes = E>>(
                 && l.start.stage() == CentralStage::WaitingRsp
             {
                 if l.start.on_peer_rsp().is_ok() {
+                    l.control.encryption_complete();
                     host.sec_inc(SEC_ACTIVE);
                     l.enc_change = Some((0, 1));
                     l.apply_data_length(host);
@@ -796,6 +785,7 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
             match l.start.begin(request.rand, request.ediv, skdm, ivm) {
                 Ok(pdu) => {
                     l.link.queue(3, pdu.as_bytes()).expect("LL_ENC_REQ fits");
+                    l.control.control_queued(0x03, now);
                     host.sec_inc(SEC_ENC_REQ);
                 }
                 Err(_) => {
@@ -818,6 +808,7 @@ fn service_security<E: AesEngine, H: LinkHost<Aes = E>>(
                 let mut buf = [0u8; MAX_ENCRYPTED];
                 buf[..len].copy_from_slice(bytes);
                 l.pending_enc_tx = Some(EncTx {
+                    opcode: Some(0x06),
                     llid: 3,
                     bytes: buf,
                     len: len as u8,
@@ -1059,10 +1050,7 @@ unsafe fn step_inner<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio, C: Instan
         radio.set_aa_crc(l.conn.params.access_addr, l.conn.params.crc_init);
     }
     if reason.is_none() && !reached(clock.now_us().wrapping_add(2000), prepare) {
-        let mut until = earlier(prepare, earlier(finish, l.conn.supervision_deadline_us()));
-        if let Some(end) = l.control.termination_deadline_us() {
-            until = earlier(until, end);
-        }
+        let until = earlier(prepare, earlier(finish, l.event_deadline().0));
         host.idle_gap(prepare, until);
         return Control::Continue;
     }
@@ -1129,13 +1117,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
     let event_limit = event_start
         .wrapping_add(u32::from(l.conn.params.interval) * 1250)
         .wrapping_sub(600);
-    let mut expires = earlier(
-        event_limit,
-        earlier(finish, l.conn.supervision_deadline_us()),
-    );
-    if let Some(end) = l.control.termination_deadline_us() {
-        expires = earlier(expires, end);
-    }
+    let expires = earlier(event_limit, earlier(finish, l.event_deadline().0));
     // The table dispatches at `prepare_us`; *tx_basic* is the late authority
     // (it rejects a start more than 10 us in the past), so it is not re-checked.
     let deadline = event_start.wrapping_sub(ARM_LEAD_US);
@@ -1149,6 +1131,9 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             l.link
                 .queue(tx.llid, &tx.bytes[..usize::from(tx.len)])
                 .expect("prepared PDU fits");
+            if let Some(opcode) = tx.opcode {
+                l.control.control_queued(opcode, clock.now_us());
+            }
             l.acl_tag = tx.tag;
             if let Some(reason) = tx.terminate {
                 l.terminate_queued(reason, clock.now_us());
@@ -1159,6 +1144,7 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             l.link.queue(1, &[]).expect("empty PDU");
         } else if let Some(pdu) = l.pop_control() {
             l.link.queue(3, pdu.payload()).expect("control PDU fits");
+            l.control.control_queued(pdu.payload()[0], clock.now_us());
         } else if let Some(reason) = l.terminate_requested.take() {
             l.link.queue(3, &[2, reason]).expect("terminate PDU");
             host.terminate_committed();
@@ -1428,25 +1414,23 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
                                 l.start_req_seen = true;
                                 host.sec_inc(SEC_START_REQ);
                             }
-                            0x0d | 0x11 if l.start.owns_link() => {
-                                let reason = if payload[0] == 0x0d {
-                                    payload.get(1).copied()
-                                } else {
-                                    payload.get(2).copied()
+                            0x07 | 0x0d | 0x11
+                                if l.start.owns_link()
+                                    && matches!(
+                                        payload,
+                                        [0x07, 0x03] | [0x0d, _] | [0x11, 0x03, _]
+                                    ) =>
+                            {
+                                // Only a refusal of LL_ENC_REQ ends this exchange.
+                                let reason = match payload {
+                                    [0x0d, reason] | [0x11, 0x03, reason] => *reason,
+                                    _ => 0x1a, // LL_UNKNOWN_RSP: unsupported remote feature.
                                 };
-                                match reason {
-                                    Some(reason) => {
-                                        // Core §5.1.4: the peer refused the key.
-                                        // Report and let its TERMINATE_IND end
-                                        // the link.
-                                        host.sec_error(reason);
-                                        l.start.abort();
-                                        l.enc = None;
-                                        l.rx_encrypted = false;
-                                        l.enc_change = Some((reason, 0));
-                                    }
-                                    None => host.note_bad_pdu(header, payload.len()),
-                                }
+                                l.control.encryption_complete();
+                                host.sec_error(reason);
+                                l.abandon_unfinished_encryption();
+                                l.enc_rsp_seen = false;
+                                l.enc_change = Some((reason, 0));
                             }
                             _ => match on_peer_control(l, payload) {
                                 Ok(action) => {
@@ -1509,6 +1493,13 @@ pub unsafe fn connection_event<E: AesEngine, H: LinkHost<Aes = E>, R: LinkRadio,
             return EventEnd::Stopped;
         }
         return EventEnd::Close(reason);
+    }
+    // A control response received in time must take effect before expiry,
+    // even if the next Host service pass would be beyond the deadline.
+    if l.deferred_rx.pending && l.deferred_rx.header & 3 == 3 {
+        if let Some(reason) = finish_deferred(host, l, clock.now_us()) {
+            return EventEnd::Close(reason);
+        }
     }
     match l.expiration(host, clock.now_us()) {
         Some(reason) => EventEnd::Close(reason),
