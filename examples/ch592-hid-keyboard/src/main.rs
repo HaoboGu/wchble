@@ -382,7 +382,7 @@ fn run(server: &'static keyboard::Server, keys: &'static keyboard::Keyboard) -> 
         &mut radio,
         &clock,
         &mut idle,
-        &mut Extras,
+        &mut Extras::<false>,
         PeripheralConfig::new(FEATURES).with_duration_us(SECONDS * 1_000_000),
     );
     if outcome != PeripheralOutcome::BudgetElapsed {

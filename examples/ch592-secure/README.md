@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T16:18:02+08:00"
-updated_at: "2026-12-31T22:33:15+08:00"
+updated_at: "2027-01-01T12:33:03+08:00"
 ---
 
 # CH592 secure peripheral
@@ -15,8 +15,13 @@ a peer.
 
 ## Storage and startup
 
-Reserve **two 256-byte DataFlash pages** at offsets `0x7C00` and `0x7D00`
-before running this example. The firmware only accesses these pages.
+Reserve **two 256-byte DataFlash pages** before flashing. The default
+four-byte service uses offsets `0x7C00` and `0x7D00`. The optional `dle`
+service uses **`0x7A00` and `0x7B00`** and a different static identity
+because adding a notification descriptor changes the cached GATT table.
+Both packet pool sizes share the DLE identity and bond. Check the selected
+pages are available on the test board. Each build accesses only its pair.
+
 Strict boot requires both pages to be readable. Each must be erased or
 contain a valid record. Two erased pages cause the firmware to generate
 and save a local IRK. An IRK-only snapshot permits first enrollment.
@@ -86,10 +91,70 @@ ignored. Short Write Requests return application error `0x80`, oversized
 Write Requests return `0x0D`. Use board counters to distinguish encryption
 with a restored bond from fresh pairing.
 
+## Encrypted 244-byte transfers
+
+The `dle` profile advertises as `ch592-dle`. It requires encryption for
+the value and its notification descriptor. A subscribed client receives
+one notification after each accepted 244-byte Write Request. At ATT MTU
+247, a write or notification takes 251 bytes with the L2CAP header and
+a read response takes 249. Trouble assembles these in a 251-byte packet.
+The Host and controller exchange at most 124 data bytes per ACL packet,
+so each operation needs a start and at least two continuations. The
+encrypted LL buffer fits 124 plaintext bytes and a four-byte MIC.
+
+Use Linux BlueZ with Bleak 3.1 and a controller that negotiates ATT MTU
+247. Set `ADDRESS` to the DLE `IDENTITY` in BlueZ order, reversing its
+six bytes. The client checks the address, advertised name, characteristic
+properties and bond state. It requests AcquireNotify so that a read result
+cannot masquerade as the preceding notification. Every transaction uses
+a sequence number and checks the entire notification and read-back.
+A reset clears the GATT value. Within a boot it survives disconnects.
+
+Build each image from this directory, flash it without erasing DataFlash,
+reset and start the corresponding client promptly. Start with a fresh
+test identity on both sides. Use `pool-2` in place of `pool-4` to repeat
+with two buffers. Select one pool and use `--no-default-features` for DLE.
+
+```sh
+profile=dle,pool-4,identity-adv,fal-filter
+cargo build --release --locked --no-default-features --features "$profile,short-run"
+# After flashing the 30 s image
+python3 tools/large.py --address "$ADDRESS" --pair
+
+cargo build --release --locked --no-default-features --features "$profile"
+# After flashing the 120 s image and preserving the bond
+python3 tools/large.py --address "$ADDRESS" --count 10
+
+cargo build --release --locked --no-default-features --features "$profile,hold-1800"
+# After flashing the 1,860 s image and preserving the bond
+python3 tools/large.py --address "$ADDRESS" --seconds 1800
+```
+
+Wait for the whole firmware budget plus a shutdown margin **after each
+reset**, even if the client exits early. Do not poll SRAM while the radio
+runs. Read 26,624 bytes once from `0x20000000` after parking. Keep the
+snapshot private. With GNU readelf, llvm-nm, the matching unstripped ELF
+and the client's final exchange count, check each run separately.
+
+```sh
+python3 tools/measure.py "$ELF" "$SNAPSHOT" --seconds 30 --packets 4 --writes 1 --enroll
+python3 tools/measure.py "$ELF" "$SNAPSHOT" --seconds 120 --packets 4 --connections 10 --writes 10
+python3 tools/measure.py "$ELF" "$SNAPSHOT" --seconds 1860 --packets 4 --writes "$EXCHANGES"
+```
+
+Require both client success and a passing JSON report. The tool checks
+SRAM code against the ELF, stack paint, the parked state, bond and link
+events, transaction counts, MTU, continuation counts, pool use and credit
+return. The elapsed time in the report measures the firmware budget.
+Only the client measures active traffic time. For independent air evidence,
+start an nRF Sniffer before reset and follow the static random address.
+Use the assigned access address from each CRC-valid CONNECT_IND. No keys
+are needed to inspect LL headers, length negotiation or response timing.
+
 ## Stack audit
 
-With the pinned compiler, the default, pairing, reconnect and 360 s
-privacy images all link at `_ebss = 0x20003694`. The stack starts at
+In the earlier four-byte audit, the default, pairing, reconnect and 360 s
+privacy images all linked at `_ebss = 0x20003694`. The stack starts at
 `0x20006800`, leaving 12,652 B. The linker requires 12,288 B. The
 Flash engine, radio response, memcpy and memset run in SRAM. Keeping
 memmove in Flash saves 804 B in the measured profile.
@@ -399,6 +464,16 @@ A panic parks at 255.
 | 27–34 | Advertising TX, CONNECT_IND seen, admitted, FAL retries, FAL builds, parameter updates, bonds saved or retained, maximum queued save time in µs |
 | 35–39 | RPA generations, rotations, successful resolutions, unlisted rejections, run time in µs |
 | 40–43 | Allowed scan requests, submitted responses, late responses, other response errors |
+| 44–47 (DLE) | Staged TX ACL continuations, decrypted RX continuations, ATT MTU at last write, notifications queued |
+| 48–51 (DLE) | Live pool packets, peak live packets, allocation failures, rejected ACL TX packets |
+| 52–55 (DLE) | Outstanding ACL TX packets at shutdown, pool capacity, nonempty ACL packets staged, accepted ACL completions |
+| 56–57 (DLE) | Duplicate RX packets, LL retransmissions |
+
+The TX counters cover Host ACL packets. LL retransmissions do not consume
+another Host credit. The completion counter advances when the bridge
+accepts an in-flight tag. This workload sends no zero-length Host packets.
+Compare the completion count with the staged count even when the final
+queue is empty, since disconnect can retire an unacknowledged packet.
 
 Word 26 can show `0x202802` on first pairing. Trouble attempts to remove
 the resolving-list entry before adding it. A new peer has no existing
