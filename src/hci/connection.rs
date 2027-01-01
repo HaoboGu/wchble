@@ -7,10 +7,14 @@ use crate::ll::Role;
 
 use super::transport::{self, LinkKey, Packet};
 
-/// Largest ACL payload one LL PDU carries: the DLE on-air maximum of 251
-/// octets. Sizes the TX staging buffer; the Host-facing limit is
-/// [`ACL_HOST_PACKET_LENGTH`].
-pub const ACL_DATA_PACKET_LENGTH: usize = 251;
+/// TX staging capacity in the HCI queue and the LL pending slot. The
+/// bounded-link profile already limits Host ACL packets to 124 bytes.
+/// Keep full staging for profiles that can fragment larger Host packets.
+pub const ACL_DATA_PACKET_LENGTH: usize = if cfg!(feature = "ll-packet-128") {
+    transport::HCI_PACKET_CAPACITY - 4
+} else {
+    251
+};
 /// Host ACL payload advertised by `LE Read Buffer Size`: the DLE maximum, or
 /// `HCI_PACKET_CAPACITY - 4` when that is smaller (124 on CH573 `small-ram`).
 pub const ACL_HOST_PACKET_LENGTH: usize =
@@ -802,8 +806,7 @@ impl ConnectionBridge {
     }
 
     /// Move the oldest waiting ACL packet directly into `out` via direct
-    /// staging, avoiding extra full-packet return-by-value copies (the on-air
-    /// ACL staging copy is 251 bytes).
+    /// staging, avoiding extra full-packet return-by-value copies.
     #[cfg_attr(highcode_tifs, link_section = ".highcode")]
     pub fn take_tx_acl_into(&mut self, out: &mut TxAclSlot<'_>) {
         if self.disconnecting || self.resetting {

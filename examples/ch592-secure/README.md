@@ -1,6 +1,6 @@
 ---
 created_at: "2026-12-31T16:18:02+08:00"
-updated_at: "2026-12-31T22:33:15+08:00"
+updated_at: "2027-01-01T13:02:51+08:00"
 ---
 
 # CH592 secure peripheral
@@ -15,8 +15,13 @@ a peer.
 
 ## Storage and startup
 
-Reserve **two 256-byte DataFlash pages** at offsets `0x7C00` and `0x7D00`
-before running this example. The firmware only accesses these pages.
+Reserve **two 256-byte DataFlash pages** before flashing. The default
+four-byte service uses offsets `0x7C00` and `0x7D00`. The optional `dle`
+service uses **`0x7A00` and `0x7B00`** and a different static identity
+because adding a notification descriptor changes the cached GATT table.
+Both packet pool sizes share the DLE identity and bond. Check the selected
+pages are available on the test board. Each build accesses only its pair.
+
 Strict boot requires both pages to be readable. Each must be erased or
 contain a valid record. Two erased pages cause the firmware to generate
 and save a local IRK. An IRK-only snapshot permits first enrollment.
@@ -86,10 +91,71 @@ ignored. Short Write Requests return application error `0x80`, oversized
 Write Requests return `0x0D`. Use board counters to distinguish encryption
 with a restored bond from fresh pairing.
 
+## Encrypted 244-byte transfers
+
+The `dle` profile advertises as `ch592-dle`. It requires encryption for
+the value and its notification descriptor. A subscribed client receives
+one notification after each accepted 244-byte Write Request. At ATT MTU
+247, a write or notification takes 251 bytes with the L2CAP header and
+a read response takes 249. Trouble assembles these in a 251-byte packet.
+The Host and controller exchange at most 124 data bytes per ACL packet,
+so each operation needs a start and at least two continuations. The
+encrypted LL buffer fits 124 plaintext bytes and a four-byte MIC.
+
+Use Linux BlueZ with Bleak 3.1 and a controller that negotiates ATT MTU
+247. Set `ADDRESS` to the DLE `IDENTITY` in BlueZ order, reversing its
+six bytes. The client checks the address, advertised name, characteristic
+properties and bond state. It requests AcquireNotify so that a read result
+cannot masquerade as the preceding notification. Every transaction uses
+a sequence number and checks the entire notification and read-back.
+A reset clears the GATT value. Within a boot it survives disconnects.
+
+Build each image from this directory, flash it without erasing DataFlash,
+reset and start the corresponding client promptly. Start with a fresh
+test identity on both sides. Use `pool-2` in place of `pool-4` to repeat
+with two buffers. Select one pool and use `--no-default-features` for DLE.
+
+```sh
+profile=dle,pool-4,identity-adv,fal-filter
+cargo build --release --locked --no-default-features --features "$profile,short-run"
+# After flashing the 30 s image
+python3 tools/large.py --address "$ADDRESS" --pair
+
+cargo build --release --locked --no-default-features --features "$profile"
+# After flashing the 120 s image and preserving the bond
+python3 tools/large.py --address "$ADDRESS" --count 10
+
+cargo build --release --locked --no-default-features --features "$profile,hold-1800"
+# After flashing the 1,860 s image and preserving the bond
+python3 tools/large.py --address "$ADDRESS" --seconds 1800
+```
+
+Wait for the whole firmware budget plus a shutdown margin **after each
+reset**, even if the client exits early. Allow at least 15 extra seconds
+for these bench runs. Do not poll SRAM while the radio
+runs. Read 26,624 bytes once from `0x20000000` after parking. Keep the
+snapshot private. With GNU readelf, llvm-nm, the matching unstripped ELF
+and the client's final exchange count, check each run separately.
+
+```sh
+python3 tools/measure.py "$ELF" "$SNAPSHOT" --seconds 30 --packets 4 --writes 1 --enroll
+python3 tools/measure.py "$ELF" "$SNAPSHOT" --seconds 120 --packets 4 --connections 10 --writes 10
+python3 tools/measure.py "$ELF" "$SNAPSHOT" --seconds 1860 --packets 4 --writes "$EXCHANGES"
+```
+
+Require both client success and a passing JSON report. The tool checks
+SRAM code against the ELF, stack paint, the parked state, bond and link
+events, transaction counts, MTU, continuation counts, pool use and credit
+return. The elapsed time in the report measures the firmware budget.
+Only the client measures active traffic time. For independent air evidence,
+start an nRF Sniffer before reset and follow the static random address.
+Use the assigned access address from each CRC-valid CONNECT_IND. No keys
+are needed to inspect LL headers, length negotiation or response timing.
+
 ## Stack audit
 
-With the pinned compiler, the default, pairing, reconnect and 360 s
-privacy images all link at `_ebss = 0x20003694`. The stack starts at
+In the earlier four-byte audit, the default, pairing, reconnect and 360 s
+privacy images all linked at `_ebss = 0x20003694`. The stack starts at
 `0x20006800`, leaving 12,652 B. The linker requires 12,288 B. The
 Flash engine, radio response, memcpy and memset run in SRAM. Keeping
 memmove in Flash saves 804 B in the measured profile.
@@ -116,6 +182,74 @@ to obtain the remaining bytes. The measured peak is the gap minus this
 remainder.
 
 ## Board checks
+
+### Encrypted GATT with bounded buffers
+
+On 2027-01-01 a CH592 board with WCH-Link ran the
+[244-byte tests](#encrypted-244-byte-transfers) against Linux BlueZ.
+The release images match the load bytes rebuilt from `dbfd6cb`. Both
+pool sizes used static advertising, FAL, one Host ACL credit, ATT MTU 247
+and a single peripheral connection. The [RAM comparison](../../docs/resource-profiles.md#ch592-secure-gatt)
+separates the effect of TX staging from the packet pool.
+
+Each exchange includes a Write Request, one matching notification and a
+read-back. Each connection also starts with a read. TX counts below are
+staged and completed Host ACL packets. Continuation counts are from the
+Peripheral's perspective. The stack figures measure changes to painted
+words, including pinned futures. They cannot bound every execution path.
+
+| Pool | Run | ELF SHA-256 prefix | Links | Exchanges | TX staged / completed | TX / RX continuations | Peak stack / unused (B) |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | Fresh enrollment | `893c4d99dcd5` | 1 | 1 | 29 / 29 | 6 / 2 | 9,364 / 3,152 |
+| 4 | Bonded reconnects | `44f79ecb042f` | 10 | 10 | 150 / 150 | 60 / 20 | 7,508 / 5,008 |
+| 4 | Continuous traffic | `6fe7d5904276` | 1 | 2,226 | 15,590 / 15,590 | 8,906 / 4,452 | 7,508 / 5,008 |
+| 2 | Fresh enrollment, repeat | `67710a09489e` | 1 | 1 | 29 / 29 | 6 / 2 | 9,364 / 3,656 |
+| 2 | Bonded reconnects | `3a75a517562d` | 10 | 10 | 150 / 150 | 60 / 20 | 7,508 / 5,512 |
+| 2 | Reset without reflash | `67710a09489e` | 2 | 2 | 30 / 30 | 12 / 4 | 7,508 / 5,512 |
+| 2 | Short traffic check | `67710a09489e` | 1 | 18 | 134 / 134 | 74 / 36 | 7,508 / 5,512 |
+
+Both ten-link runs resolved ten peer RPAs and recorded ten LTK requests
+and replies, ten bonded encryption events, ten closes and zero new
+pairings. The two-packet run reused the bond from a four-packet build.
+A separate two-packet enrollment followed by a reset without reflashing
+verified two more bonded links. On that enrollment an early snapshot
+still showed stage 2 after a 4 s margin. A later read showed stage 3.
+The table uses an independent enrollment with a 15 s margin. The reason
+for the timing difference is unknown.
+
+All reported boots parked at stage 3 with one verified bond. Pool use
+peaked at two packets and returned to zero. There were no allocation
+failures, rejected or outstanding TX packets, Host or bridge errors,
+MIC or security failures, late transmissions or supervision timeouts.
+The two-packet configuration used every buffer at peak. Keep four as the
+default until other peers and workloads have exercised the smaller pool.
+
+The four-packet client ran for **1,800.057 s** in one connection.
+The board counted 2,227 reads, 2,226 writes and 2,226 queued notifications.
+It also recorded 277 RX backpressure events, 1,180 duplicates and 1,210
+retransmissions. The two ten-link runs recorded 69 backpressure events
+with four packets and 33 with two. These counts vary with radio conditions.
+The test serializes requests and verifies integrity and progress. It does
+not measure maximum throughput. Only the four-packet build ran for 30 minutes.
+
+An nRF Sniffer followed both reported enrollments through SMP and LL
+encryption startup. The Peripheral advertised RX/TX limits of 124/124 B
+and the Central answered 251/251 B. The sniffer followed 8/10 encryption
+starts in each ten-link run. On those 16 links, CRC-valid LE 1M data
+included encrypted LLID 2, 1, 1 sequences with lengths 128, 128, 7 B in
+both directions and 128, 128, 5 B from the Peripheral, including MICs.
+The client and firmware verified values. The sniffer observed headers
+without keys. The long run had no concurrent sniffer capture and local
+Central HCI monitoring was unavailable.
+
+For the ten-link captures, require a CRC-valid Central packet immediately
+followed by a CRC-valid Peripheral reply on the same access address,
+channel and event, with consecutive frame and Nordic packet counters.
+All 1,015 eligible response gaps were 149–150 µs, including 68 pairs
+with a 128-byte packet after encryption startup. The Nordic end-to-start
+delta matched the difference in LE 1M start timestamps minus
+`80 + 8 × previous_length` µs. Missing capture frames cannot establish
+a response time or packet loss.
 
 ### Strict store enrollment and reconnect
 
@@ -399,6 +533,16 @@ A panic parks at 255.
 | 27–34 | Advertising TX, CONNECT_IND seen, admitted, FAL retries, FAL builds, parameter updates, bonds saved or retained, maximum queued save time in µs |
 | 35–39 | RPA generations, rotations, successful resolutions, unlisted rejections, run time in µs |
 | 40–43 | Allowed scan requests, submitted responses, late responses, other response errors |
+| 44–47 (DLE) | Staged TX ACL continuations, decrypted RX continuations, ATT MTU at last write, notifications queued |
+| 48–51 (DLE) | Live pool packets, peak live packets, allocation failures, rejected ACL TX packets |
+| 52–55 (DLE) | Outstanding ACL TX packets at shutdown, pool capacity, nonempty ACL packets staged, accepted ACL completions |
+| 56–57 (DLE) | Duplicate RX packets, LL retransmissions |
+
+The TX counters cover Host ACL packets. LL retransmissions do not consume
+another Host credit. The completion counter advances when the bridge
+accepts an in-flight tag. This workload sends no zero-length Host packets.
+Compare the completion count with the staged count even when the final
+queue is empty, since disconnect can retire an unacknowledged packet.
 
 Word 26 can show `0x202802` on first pairing. Trouble attempts to remove
 the resolving-list entry before adding it. A new peer has no existing

@@ -8,8 +8,26 @@ use wchble::rf::family::ch592::Ch592Aes;
 use wchble::time::{ExtendingTicks, InstantUs, TickRate};
 use wchble_trouble::time_driver;
 
-pub(super) struct Extras;
-impl LinkExtras for Extras {
+pub(super) struct Extras<const COUNT_FRAGMENTS: bool>;
+impl<const COUNT_FRAGMENTS: bool> LinkExtras for Extras<COUNT_FRAGMENTS> {
+    fn diag_acl_tx(&mut self, llid: u8, _payload: &[u8]) {
+        if COUNT_FRAGMENTS {
+            inc(54);
+            if llid == 1 {
+                inc(44);
+            }
+        }
+    }
+    fn diag_acl_acked(&mut self) {
+        if COUNT_FRAGMENTS {
+            inc(55);
+        }
+    }
+    fn diag_acl_plain(&mut self, llid: u8, payload: &[u8]) {
+        if COUNT_FRAGMENTS && llid == 1 && !payload.is_empty() {
+            inc(45);
+        }
+    }
     type Aes = Ch592Aes;
     fn local_features(&self) -> [u8; 8] {
         FEATURES
@@ -31,6 +49,8 @@ impl LinkExtras for Extras {
             16 => inc(19),
             19 => inc(20),
             20 => inc(21),
+            24 if COUNT_FRAGMENTS => inc(56),
+            25 if COUNT_FRAGMENTS => inc(57),
             29 => inc(22),
             31 => inc(23),
             63 => inc(24),

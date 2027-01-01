@@ -1,11 +1,11 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2027-01-01T02:45:45+08:00"
+updated_at: "2027-01-01T14:42:36+08:00"
 ---
 
 # wchble BLE bring-up backlog
 
-Updated 2026-12-31. Open checkboxes here are **active product-readiness
+Updated 2027-01-01. Open checkboxes here are **active product-readiness
 gates only**. Deferred, hardware-blocked and non-blocking follow-ups live in
 [Deferred / Parked](#deferred--parked) without open checkboxes. Do not retry
 away failures or retroactively change archived results. Stage status follows
@@ -572,6 +572,33 @@ separate CH582M receiver in #110. Remaining extended-scan scope
 No open checkboxes in this section. These items are explicitly deferred,
 hardware-blocked, optional, or non-blocking. Revisit only when a product
 need, hardware or size scheme unblocks them.
+
+### CH592 encrypted GATT follow-ups
+
+Use the [244-byte Linux BlueZ results](examples/ch592-secure/README.md#encrypted-gatt-with-bounded-buffers)
+as the baseline. Keep the four-packet default while these checks are parked.
+
+- **RX backpressure and retransmissions.** The four-packet run recorded
+  277 backpressure events, 1,180 duplicates and 1,210 retransmissions
+  over 2,226 exchanges. Compare matched runs at fixed connection parameters.
+  Correlate Host polling, ACL credit return and LL sequence numbers before
+  attributing retries to queue pressure. Recheck data integrity and stack
+  headroom after any tuning.
+- **Two-packet endurance and peer coverage.** Pool use peaked at 2/2.
+  Repeat the 1,800 s workload with two packets, then test both sizes with
+  another Central such as Android. Include fresh enrollment, reset and ten
+  bonded reconnects. Require matching notifications and read-backs, all TX
+  credits returned and no allocation failures or supervision losses.
+- **Independent link evidence.** The sniffer followed 8/10 encryption
+  starts per pool. Capture Central HCI events alongside the air trace for
+  all ten links and during sustained traffic. Match encryption, negotiated
+  lengths and disconnect reasons to board counters. Report capture gaps
+  separately from link failures.
+- **Shutdown timing.** One 30 s enrollment still showed stage 2 after a
+  4 s margin. A later snapshot and a separate run with a 15 s margin
+  reached stage 3. Compare reset, first and last advertising timestamps
+  and the firmware clock without polling live SRAM. Establish a reliable
+  end-of-run signal before shortening the margin.
 
 ### CH592 review follow-ups
 
