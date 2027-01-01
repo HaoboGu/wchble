@@ -1341,7 +1341,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
                 FINISH,
                 64,
                 &mut arm,
-                true,
+                RxTurnaround::Response,
                 rx_air_limit(false),
             )
         };
@@ -1367,7 +1367,7 @@ fn primed_receive_stops_after_a_crc_good_oversize_pdu() {
             FINISH,
             64,
             &mut arm,
-            true,
+            RxTurnaround::Response,
             rx_air_limit(false),
         )
     };

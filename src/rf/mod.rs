@@ -222,6 +222,33 @@ pub trait LinkRadio: Radio {
         // SAFETY: forwarded from the caller.
         unsafe { self.tx_basic(clock, frame, 0, Some(start)) }.map(|()| Response::Completed)
     }
+    /// Whether [`Self::respond_connect_ind`] requires the RX engine to remain
+    /// running after advertising reception (hardware T_IFS initiation, e.g.
+    /// CH585 `initiate_tx`).
+    fn keep_rx_for_initiate(&self) -> bool {
+        false
+    }
+
+    /// Transmit `CONNECT_IND` in response to a connectable advertising PDU
+    /// ending at `rx_end_us`.
+    ///
+    /// Defaults to [`Self::respond`] scheduled at
+    /// `rx_end_us + self.response_lead_us()`. Backends whose LLE starts
+    /// `CONNECT_IND` at hardware T_IFS from an active RX window override this
+    /// alongside [`Self::keep_rx_for_initiate`].
+    ///
+    /// # Safety
+    /// Same DMA lifetime and `stop` obligations as [`Self::respond`].
+    unsafe fn respond_connect_ind<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        rx_end_us: u32,
+    ) -> Result<Response> {
+        let start = rx_end_us.wrapping_add(self.response_lead_us());
+        // SAFETY: forwarded from the caller.
+        unsafe { self.respond(clock, frame, start) }
+    }
 }
 
 /// Placeholder backend when no chip feature is selected.

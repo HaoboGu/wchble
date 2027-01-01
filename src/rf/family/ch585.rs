@@ -825,6 +825,25 @@ ch58x_common! {
         }
         rc
     }
+
+    fn keep_rx_for_initiate(&self) -> bool {
+        true
+    }
+
+    #[cfg_attr(
+        all(target_arch = "riscv32", not(feature = "small-ram")),
+        link_section = ".highcode"
+    )]
+    #[inline(never)]
+    unsafe fn respond_connect_ind<T: InstantUs>(
+        &mut self,
+        clock: &T,
+        frame: &[u8],
+        _rx_end_us: u32,
+    ) -> Result<crate::rf::Response> {
+        self.initiate_tx(clock, frame)
+            .map(|_| crate::rf::Response::Completed)
+    }
 }
 
 /// AES-128 block engine for CH585.
