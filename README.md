@@ -1,6 +1,6 @@
 ---
 created_at: "2023-12-31T09:44:01+08:00"
-updated_at: "2027-01-01T02:45:45+08:00"
+updated_at: "2027-01-01T11:42:56+08:00"
 ---
 
 # wchble
@@ -34,6 +34,8 @@ official EVT example surface with what this repository actually implements,
 with per-chip evidence grades. The
 [support matrix](docs/support-matrix.md) summarizes chip hardware, EVT library
 families, capability grades, and product-readiness tiers.
+The [firmware resource guide](docs/resource-profiles.md) covers ELF budgets,
+HCI queue sizes and SRAM code placement.
 
 CH57x bring-up uses **CH573**. Verify the target and probe before flashing.
 

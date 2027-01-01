@@ -21,6 +21,14 @@ jobs:
             features: controller,hogp
           - profile: CH585 controller
             features: ch585,controller
+          - profile: Single link with full queues and 128-byte HCI
+            features: ch585,controller,single-link,hci-packet-128
+          - profile: Compact HCI with two links
+            features: ch585,controller,hci-compact
+          - profile: Compact HCI with one link
+            features: ch585,controller,hci-compact,single-link
+          - profile: CH592 response path with independent HCI storage
+            features: ch592-tifs,controller,single-link,hci-compact,hci-packet-128
           - profile: CH585 multi-link
             features: ch585,controller,multi-link
           - profile: small-ram
@@ -51,6 +59,10 @@ jobs:
         env:
           FEATURES: ${{ matrix.features }}
         run: cargo test --locked --lib --features "$FEATURES"
+
+      - name: Test firmware resource accounting
+        if: matrix.features == 'controller,hogp'
+        run: python3 -m unittest discover -s tools -p test_firmware_size.py
 
       - name: Check CH592 secure HCI reporting and reconnect client
         if: matrix.features == 'ch592,controller,small-ram'
@@ -110,6 +122,12 @@ jobs:
       matrix:
         include:
           - fixture: trouble-host
+          - fixture: trouble-host
+            features: wchble/hci-compact
+          - fixture: trouble-host
+            features: compact-peripheral
+          - fixture: secure-host
+            features: secure,wchble/hci-compact,wchble/single-link,trouble-host/default-packet-pool-size-8
           - fixture: secure-host
             features: secure
           - fixture: secure-host
@@ -156,11 +174,41 @@ jobs:
             trouble: true
           - example: ch585-trouble-gatt
             trouble: true
+            budget: --chip ch585 --max-flash 215040 --max-static-ram 57344
+          - example: ch585-trouble-gatt
+            trouble: true
+            features: split-highcode,compact-peripheral
+            budget: --chip ch585 --max-static-ram 36864 --max-highcode 27648
+          - example: ch585-trouble-gatt
+            trouble: true
+            features: split-highcode,compact-peripheral,host-pool-8
+            profile: size
+            budget: --chip ch585 --max-flash 163840 --max-static-ram 25600
+          - example: ch585-trouble-gatt
+            trouble: true
+            features: privacy,split-highcode,compact-peripheral,host-pool-8
+            profile: size
+            budget: --chip ch585 --max-flash 266240 --max-static-ram 32768
+          - example: ch585-trouble-gatt
+            trouble: true
+            features: hogp,split-highcode
+            profile: size
+            budget: --chip ch585 --max-flash 327680 --max-static-ram 49152
+          - example: ch585-trouble-gatt
+            trouble: true
+            features: cp,privacy,split-highcode
+            profile: size
+            budget: --chip ch585 --max-flash 327680 --max-static-ram 49152
           - example: ch592-peripheral
           - example: ch592-peripheral
             features: long-run
           - example: ch592-trouble-adv
             trouble: true
+            budget: --chip ch592 --max-static-ram 15360
+          - example: ch592-trouble-adv
+            trouble: true
+            features: short-run,scan-rsp,phy-peer,wchble/hci-packet-128
+            budget: --chip ch592 --max-static-ram 13312 --max-highcode 4096
           - example: ch592-trouble-adv
             trouble: true
             features: scan-rsp,phy-peer
@@ -254,8 +302,10 @@ jobs:
             features: role-tx
           - example: ch573-central
             trouble: true
+            budget: --chip ch573 --min-stack-gap 4352
           - example: ch573-trouble-adv
             trouble: true
+            budget: --chip ch573 --min-stack-gap 4352
           - example: ch573-trouble-adv
             trouble: true
             features: host-self-test
@@ -281,6 +331,7 @@ jobs:
             features: sync
           - example: ch582-peripheral
             trouble: true
+            budget: --chip ch582 --max-static-ram 19456
           - example: ch582-peripheral
             features: long-run
             trouble: true
@@ -333,6 +384,9 @@ jobs:
       - name: Link release firmware
         working-directory: wchble/examples/${{ matrix.example }}
         env:
+          PROFILE: ${{ matrix.profile || 'release' }}
+          BUDGET: ${{ matrix.budget }}
+          EXAMPLE: ${{ matrix.example }}
           NO_DEFAULT: ${{ matrix.no_default }}
           FEATURES: ${{ matrix.features }}
         run: |
@@ -343,4 +397,22 @@ jobs:
           if [[ -n "$FEATURES" ]]; then
             args+=(--features "$FEATURES")
           fi
-          cargo build --locked --release "${args[@]}"
+          cargo build --locked --profile "$PROFILE" "${args[@]}"
+          if [[ -n "$BUDGET" ]]; then
+            read -ra limits <<< "$BUDGET"
+            if [[ "$FEATURES" == *split-highcode* ]]; then
+              limits+=(--require-highcode wchble::ll::link::connection_event
+                       --require-highcode wchble::ll::link::receive_window
+                       --require-highcode wchble::ll::link::transmit)
+              if [[ "$FEATURES" == *compact-peripheral* ]]; then
+                limits+=(--require-highcode ch585_trouble_gatt::advertise_channel)
+              elif [[ "$FEATURES" == *hogp* || "$FEATURES" == *cp,* ]]; then
+                limits+=(--require-highcode wchble::ll::link::central::connection_event)
+              fi
+            fi
+            if [[ "$EXAMPLE" == ch592-trouble-adv ]]; then
+              limits+=(--require-highcode wchble::ll::link::transmit
+                       --require-highcode '<wchble::rf::family::ch592::Ch592Radio as wchble::rf::LinkRadio>::respond')
+            fi
+            python3 ../../tools/firmware_size.py target/riscv32*-unknown-none-elf/"$PROFILE/$EXAMPLE" "${limits[@]}"
+          fi
