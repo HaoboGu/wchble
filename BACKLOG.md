@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2027-01-01T14:42:36+08:00"
+updated_at: "2027-01-01T21:45:25+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -572,6 +572,17 @@ separate CH582M receiver in #110. Remaining extended-scan scope
 No open checkboxes in this section. These items are explicitly deferred,
 hardware-blocked, optional, or non-blocking. Revisit only when a product
 need, hardware or size scheme unblocks them.
+
+### CH585 resource profiles (PR #131)
+
+- The [six-run CH585 comparison](docs/resource-profiles.md#two-credit-ch585-board-comparison)
+  recovered default throughput within 1.2% using two TX credits for serialized
+  writes and notifications. Keep `paired-tx` opt-in. Measure peak stack use
+  and calibrated T_IFS before changing defaults. Recheck the 25600 B static
+  RAM limit on toolchain changes, as the measured build leaves 4 B.
+- S0/S1 (privacy), CP (dual role) and HID passed the applicable build checks.
+  Board tests were blocked by occupied persistent bond slots. Use isolated
+  storage or a dedicated test board before running these four images.
 
 ### CH592 encrypted GATT follow-ups
 

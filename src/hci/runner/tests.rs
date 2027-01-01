@@ -4132,7 +4132,7 @@ fn reset_while_only_a_background_role_runs_waits_for_the_radio() {
 
 #[cfg(all(not(single_link), feature = "hci-compact"))]
 #[test]
-fn dual_in_place_runner_routes_full_packets_with_one_shared_credit() {
+fn dual_in_place_runner_routes_full_packets_with_compact_queues() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
     let mut storage = core::mem::MaybeUninit::uninit();
@@ -4141,7 +4141,7 @@ fn dual_in_place_runner_routes_full_packets_with_one_shared_credit() {
         SoftRunner::new_in_place(storage.as_mut_ptr());
         storage.assume_init_mut()
     };
-    assert_eq!((MAX_LINKS, ACL_CREDITS), (2, 1));
+    assert_eq!(MAX_LINKS, 2);
     open(runner);
     let mut central = info_h(2);
     central.role = crate::ll::Role::Central;
@@ -5426,13 +5426,13 @@ fn sync_lifecycle_events_queue_in_order_under_backpressure() {
 
 #[cfg(feature = "hci-compact")]
 #[test]
-fn compact_rings_report_one_acl_credit() {
+fn compact_rings_report_physical_tx_capacity() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
     let mut runner = SoftRunner::new();
-    // The pool holds one packet; a larger ask stays at the pool size.
+    // An oversized request must leave the advertised credit window intact.
     runner.set_acl_credits_report(5);
-    assert_eq!(runner.acl_credits_report, 1);
+    assert_eq!(runner.acl_credits_report, ACL_CREDITS);
     pollster::block_on(async {
         inject_cmd(0x2002, &[]);
         runner.serve_one().await;
@@ -5442,7 +5442,7 @@ fn compact_rings_report_one_acl_credit() {
             &[
                 ACL_DATA_PACKET_LENGTH as u8,
                 (ACL_DATA_PACKET_LENGTH >> 8) as u8,
-                1,
+                ACL_CREDITS,
             ],
         );
     });

@@ -7,6 +7,7 @@ edition = "2021"
 publish = false
 
 [features]
+paired-tx = ["compact-peripheral", "wchble/hci-compact-2tx"]
 compact-peripheral = [
     "wchble/single-link",
     "wchble/hci-compact",

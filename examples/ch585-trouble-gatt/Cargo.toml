@@ -12,6 +12,8 @@ default = []
 split-highcode = []
 # Only change HCI topology and queue depth. Does not move LL or RF code.
 compact-peripheral = ["wchble/single-link", "wchble/hci-compact"]
+# Let a Write Response and its notification queue before the first ACK.
+paired-tx = ["compact-peripheral", "wchble/hci-compact-2tx"]
 # Independent Trouble Host packet pool. Does not change HCI credits or MTU.
 host-pool-8 = ["trouble-host/default-packet-pool-size-8"]
 long-run = []

@@ -400,6 +400,62 @@ mod tests {
     }
 
     #[test]
+    fn write_response_and_notification_share_the_tx_window() {
+        let _guard = crate::serialize();
+        let capacity = wchble::hci::connection::ACL_CREDITS;
+        #[cfg(feature = "paired-tx")]
+        assert_eq!(capacity, 2);
+
+        // Also cap the same runner build at one advertised credit. This isolates
+        // Host flow control from queue allocation, pool size and link count.
+        for credits in 1..=capacity.min(2) {
+            let stats = host::HostStats::new();
+            let mut controller = SoftRunner::new();
+            if credits < capacity {
+                controller.set_acl_credits_report(credits as u8);
+            }
+            let mut future = pin!(host::run(
+                wchble::hci::new(),
+                &stats,
+                host::RANDOM_ADDRESS,
+                None,
+                900
+            ));
+            let mut fixture = Fixture {
+                host: future.as_mut(),
+                stats: &stats,
+                controller,
+                acknowledged: 0,
+            };
+            fixture.until("advertising", |f| f.controller.adv_enabled());
+            fixture.connect(1);
+            let (start, end) = fixture.find_service_long(&host::SERVICE_UUID);
+            let (value, _, cccd) = fixture.find_characteristic_long(start, end, &host::VALUE_UUID);
+            fixture.write(cccd.unwrap(), &[1, 0], 0);
+            let [lo, hi] = value.to_le_bytes();
+            for n in 1..=10 {
+                fixture.inject(&[0x12, lo, hi, n, 0, 0, 0]);
+                // Give the Host a bounded idle window, withholding all LL ACKs.
+                for _ in 0..4 {
+                    fixture.pump();
+                }
+                let bridge = &mut fixture.controller.bridge;
+                let response = bridge.take_tx_acl().expect("missing Write Response");
+                assert_eq!(response.llid, 2);
+                assert_eq!(response.bytes[..response.len], [1, 0, 4, 0, 0x13]);
+                // The LL checks has_tx_acl() here when choosing the MD bit.
+                assert_eq!(bridge.has_tx_acl(), credits == 2);
+                assert_eq!(bridge.tx_outstanding(), credits);
+                assert_eq!(bridge.tx_rejected(), 0);
+                fixture.ack(response.tag);
+                assert_eq!(fixture.collect(1), [vec![0x1b, lo, hi, n, 0, 0, 0]]);
+                assert_eq!(fixture.controller.bridge.tx_outstanding(), 0);
+            }
+            fixture.disconnect(1);
+        }
+    }
+
+    #[test]
     fn real_host_discovery_read_write_notify_and_reconnect() {
         let _guard = crate::serialize();
         // The transport is process-global: keep the whole lifecycle in one test.

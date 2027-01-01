@@ -42,7 +42,9 @@ mod bounds {
         };
         assert_eq!(transport::MAX_LINKS, links);
         assert_eq!(super::CMD_SLOTS, links * 2);
-        let depth = if cfg!(feature = "hci-compact") {
+        let depth = if cfg!(feature = "hci-compact-2tx") {
+            (4, 1, 2)
+        } else if cfg!(feature = "hci-compact") {
             (4, 1, 1)
         } else {
             (16, 5, 5)
