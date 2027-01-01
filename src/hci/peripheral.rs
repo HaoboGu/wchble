@@ -871,6 +871,14 @@ impl<E: LinkExtras> LinkExtras for RunnerExtras<'_, E> {
         self.inner.diag_acl_raw(llid, payload, ciphertext);
     }
     #[inline(always)]
+    fn diag_acl_tx(&mut self, llid: u8, payload: &[u8]) {
+        self.inner.diag_acl_tx(llid, payload);
+    }
+    #[inline(always)]
+    fn diag_acl_acked(&mut self) {
+        self.inner.diag_acl_acked();
+    }
+    #[inline(always)]
     fn diag_acl_plain(&mut self, llid: u8, payload: &[u8]) {
         self.inner.diag_acl_plain(llid, payload);
     }
@@ -941,6 +949,43 @@ mod tests {
     use crate::hci::NoopExtras;
     use crate::rf::{Channel, Radio, RfCallback, RxState};
     use crate::{Error, Result};
+
+    #[test]
+    fn peripheral_forwards_acl_fragment_and_completion_diagnostics() {
+        #[derive(Default)]
+        struct Observer {
+            starts: usize,
+            continuations: usize,
+            completions: usize,
+        }
+        impl LinkExtras for Observer {
+            type Aes = crate::crypto::Aes128;
+
+            fn diag_acl_tx(&mut self, llid: u8, payload: &[u8]) {
+                match llid {
+                    2 => self.starts += 1,
+                    1 => self.continuations += 1,
+                    _ => panic!("unexpected LLID"),
+                }
+                assert_eq!(payload, &[llid; 4]);
+            }
+
+            fn diag_acl_acked(&mut self) {
+                self.completions += 1;
+            }
+        }
+        let mut observer = Observer::default();
+        let mut extras = RunnerExtras {
+            inner: &mut observer,
+            idle_until: &Cell::new(None),
+        };
+        for llid in [2, 1, 1] {
+            extras.diag_acl_tx(llid, &[llid; 4]);
+            extras.diag_acl_acked();
+        }
+        assert_eq!((observer.starts, observer.continuations), (1, 2));
+        assert_eq!(observer.completions, 3);
+    }
 
     struct FakeClock {
         now: Cell<u32>,
