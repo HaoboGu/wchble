@@ -1,6 +1,6 @@
 ---
 created_at: "2023-12-31T09:44:01+08:00"
-updated_at: "2027-01-01T12:58:56+08:00"
+updated_at: "2027-01-01T22:02:09+08:00"
 ---
 
 # wchble
@@ -36,6 +36,8 @@ with per-chip evidence grades. The
 families, capability grades, and product-readiness tiers.
 The [firmware resource guide](docs/resource-profiles.md) covers ELF budgets,
 HCI queue sizes and SRAM code placement.
+Use the [symptom index](docs/pitfalls.md) to find known bring-up issues
+and the [diagnostic guide](docs/diagnostics.md) to check them on a host or board.
 
 CH57x bring-up uses **CH573**. Verify the target and probe before flashing.
 
