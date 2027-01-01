@@ -235,7 +235,8 @@ pub trait LinkRadio: Radio {
     /// Defaults to [`Self::respond`] scheduled at
     /// `rx_end_us + self.response_lead_us()`. Backends whose LLE starts
     /// `CONNECT_IND` at hardware T_IFS from an active RX window override this
-    /// alongside [`Self::keep_rx_for_initiate`].
+    /// alongside [`Self::keep_rx_for_initiate`], returning
+    /// [`Response::Unconfirmed`] if completion timed out after TX was submitted.
     ///
     /// # Safety
     /// Same DMA lifetime and `stop` obligations as [`Self::respond`].
