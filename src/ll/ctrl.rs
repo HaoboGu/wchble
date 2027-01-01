@@ -7,6 +7,7 @@
 
 use super::conn::{le16, ConnError, ConnectionUpdate, LinkTiming, PhyUpdate};
 use super::dle::{DataLength, LengthParams};
+use super::sched::CloseCause;
 
 /// Subset of LL Control opcodes used during bring-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +459,16 @@ pub enum ConnParamState {
 /// allows, so a silent Central cannot hold the Host's completion forever.
 const CONN_PARAM_TIMEOUT_US: u32 = 30_000_000;
 
+// Core 5.4 Vol 6 Part B §5.2. One T_PRT per ACL link. Compatible
+// procedures can overlap, so completing one must not disarm the others.
+const RESPONSE_TIMEOUT_US: u32 = 40_000_000;
+const ENCRYPTION: u8 = 1;
+const CENTRAL_FEATURES: u8 = 2;
+const PERIPHERAL_FEATURES: u8 = 4;
+const LENGTH: u8 = 8;
+const PHY: u8 = 16;
+const PARAMETERS: u8 = 32;
+
 #[derive(Debug, Clone, Default)]
 pub struct ControlState {
     pub peer_version: Option<LocalVersion>,
@@ -488,12 +499,19 @@ pub struct ControlState {
     phy_status: Option<u8>,
     conn_param: ConnParamParams,
     conn_param_state: ConnParamState,
-    conn_param_deadline_us: Option<u32>,
+    // Valid exactly while conn_param_state is non-idle. Avoid a second tag on small RAM.
+    conn_param_deadline_us: u32,
     /// Failure status for the Host's LE Connection Update Complete.
     conn_param_status: Option<u8>,
     version_sent: bool,
     feature_req_sent: bool,
-    termination_deadline_us: Option<u32>,
+    // Bit set for each exchange awaiting a peer response. Zero disarms T_PRT.
+    waiting: u8,
+    response_deadline: u32,
+    // Keep timer tags together so T_PRT fits the existing CH573 RAM budget.
+    // Every u32, including zero, is a valid deadline.
+    termination_started: bool,
+    termination_deadline_us: u32,
 }
 
 impl ControlState {
@@ -525,11 +543,14 @@ impl ControlState {
                 timeout: 0,
             },
             conn_param_state: ConnParamState::Idle,
-            conn_param_deadline_us: None,
+            conn_param_deadline_us: 0,
             conn_param_status: None,
             version_sent: false,
             feature_req_sent: false,
-            termination_deadline_us: None,
+            waiting: 0,
+            response_deadline: 0,
+            termination_started: false,
+            termination_deadline_us: 0,
         }
     }
 
@@ -603,13 +624,18 @@ impl ControlState {
         }
         self.conn_param = params;
         self.conn_param_state = ConnParamState::WaitFeatures;
-        self.conn_param_deadline_us = Some(now_us.wrapping_add(CONN_PARAM_TIMEOUT_US));
+        self.conn_param_deadline_us = now_us.wrapping_add(CONN_PARAM_TIMEOUT_US);
         Ok(())
     }
 
     /// Build the request once the Central's features are known. `None` while
     /// waiting for them, when a PDU slot is busy, or after a failure.
-    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    // CH585 builds this request in the service gap. Reserve SRAM for the
+    // event path that handles peer PDUs and starts the response timer.
+    #[cfg_attr(
+        all(highcode_non_ch573, not(feature = "ch585")),
+        link_section = ".highcode"
+    )]
     pub fn conn_param_request_pdu(&mut self, reference_event: u16) -> Option<ControlPdu> {
         if self.conn_param_state != ConnParamState::WaitFeatures {
             return None;
@@ -628,10 +654,7 @@ impl ControlState {
     }
 
     pub fn conn_param_expired(&self, now_us: u32) -> bool {
-        self.conn_param_busy()
-            && self
-                .conn_param_deadline_us
-                .is_some_and(|end| super::conn::time_reached(now_us, end))
+        self.conn_param_busy() && super::conn::time_reached(now_us, self.conn_param_deadline_us)
     }
 
     /// End the procedure with a failure status for the Host's completion.
@@ -640,13 +663,11 @@ impl ControlState {
             self.conn_param_status = Some(status);
         }
         self.conn_param_state = ConnParamState::Idle;
-        self.conn_param_deadline_us = None;
     }
 
     /// The Central's own update ends our request; its Instant reports success.
     fn on_peer_conn_update(&mut self) {
         self.conn_param_state = ConnParamState::Idle;
-        self.conn_param_deadline_us = None;
     }
 
     pub fn take_conn_param_status(&mut self) -> Option<u8> {
@@ -670,7 +691,12 @@ impl ControlState {
     }
 
     /// Send one `LL_LENGTH_REQ` with the current local limits.
-    #[cfg_attr(highcode_non_ch573, link_section = ".highcode")]
+    // CH585 builds this request in the service gap. Reserve SRAM for the
+    // event path that handles peer PDUs and starts the response timer.
+    #[cfg_attr(
+        all(highcode_non_ch573, not(feature = "ch585")),
+        link_section = ".highcode"
+    )]
     pub fn length_request(&mut self) -> ControlPdu {
         self.data_length.mark_sent_request();
         ControlPdu::length_req(self.data_length.local_params())
@@ -695,27 +721,100 @@ impl ControlState {
         self.local_features[0] & (1 << FEATURE_LE_DATA_LENGTH_EXTENSION) != 0
     }
 
+    /// Record a fresh LL Control PDU entering the transmit sequence. Use the
+    /// plaintext opcode even for a prefetched ciphertext. Never call for retries.
+    #[cfg_attr(highcode_hot_ll, link_section = ".highcode")]
+    pub fn control_queued(&mut self, opcode: u8, now_us: u32) {
+        self.waiting |= match opcode {
+            // Connection and channel map updates have no T_PRT. Termination
+            // has its own shorter timer and must not extend an existing wait.
+            0x00..=0x02 => return,
+            0x03..=0x05 => ENCRYPTION,
+            0x08 => CENTRAL_FEATURES,
+            0x0e => PERIPHERAL_FEATURES,
+            0x0f | 0x10 => PARAMETERS,
+            0x14 => LENGTH,
+            0x16 | 0x17 => PHY,
+            // A response (including START_ENC_RSP) resets a running timer
+            // but does not initiate another procedure.
+            _ => 0,
+        };
+        if self.waiting != 0 {
+            self.response_deadline = now_us.wrapping_add(RESPONSE_TIMEOUT_US);
+        }
+    }
+
+    pub(super) fn encryption_requested(&mut self, now_us: u32) {
+        // Peripheral: include the delay before LL_ENC_RSP and the Host LTK wait.
+        self.waiting |= ENCRYPTION;
+        self.response_deadline = now_us.wrapping_add(RESPONSE_TIMEOUT_US);
+    }
+
+    pub(super) fn encryption_complete(&mut self) {
+        self.waiting &= !ENCRYPTION;
+    }
+
+    fn rejected(&mut self, opcode: u8) {
+        let procedure = match opcode {
+            0x08 => CENTRAL_FEATURES,
+            0x0e => PERIPHERAL_FEATURES,
+            0x0f | 0x10 => PARAMETERS,
+            0x14 if self.waiting & LENGTH != 0 => {
+                self.data_length.clear_awaiting_rsp();
+                LENGTH
+            }
+            0x16 | 0x17 => PHY,
+            _ => 0,
+        };
+        self.waiting &= !procedure;
+    }
+
+    /// Pending T_PRT, independent of the supervision and termination deadlines.
+    pub fn procedure_deadline_us(&self) -> Option<u32> {
+        (self.waiting != 0).then_some(self.response_deadline)
+    }
+
+    /// Earliest hard deadline, including across counter wrap. Use this same
+    /// bound for the scheduler, idle gaps, RX and Host disconnect reporting.
+    #[inline]
+    pub fn link_deadline(&self, supervision: u32, established: bool) -> (u32, CloseCause) {
+        let first = match self.terminate_first_deadline_us(supervision) {
+            Some(end) => (end, CloseCause::Termination),
+            None if established => (supervision, CloseCause::SupervisionTimeout),
+            None => (supervision, CloseCause::EstablishmentTimeout),
+        };
+        match self.procedure_deadline_us() {
+            Some(at) if super::conn::time_reached(first.0, at) => {
+                (at, CloseCause::ProcedureTimeout)
+            }
+            _ => first,
+        }
+    }
+
     /// Start T_terminate when LL_TERMINATE_IND is queued for transmission
     /// (Core Vol 6 Part B §5.1.6), not when the Host asks for it: an older PDU
     /// may still be outstanding. Later received packets must not restart it.
     pub fn start_termination(&mut self, now_us: u32, timeout_slots: u16) {
-        self.termination_deadline_us
-            .get_or_insert(now_us.wrapping_add(u32::from(timeout_slots) * 10_000));
+        if !self.termination_started {
+            self.termination_started = true;
+            self.termination_deadline_us = now_us.wrapping_add(u32::from(timeout_slots) * 10_000);
+        }
     }
 
     pub fn termination_deadline_us(&self) -> Option<u32> {
-        self.termination_deadline_us
+        self.termination_started
+            .then_some(self.termination_deadline_us)
     }
 
     pub fn termination_expired(&self, now_us: u32) -> bool {
-        self.termination_deadline_us
+        self.termination_deadline_us()
             .is_some_and(|end| super::conn::time_reached(now_us, end))
     }
 
     /// T_terminate's end, only while it is not later than supervision: the
     /// timer that runs out first names the close, a tie goes to T_terminate.
     pub fn terminate_first_deadline_us(&self, supervision_us: u32) -> Option<u32> {
-        self.termination_deadline_us
+        self.termination_deadline_us()
             .filter(|&end| super::conn::time_reached(supervision_us, end))
     }
 
@@ -749,6 +848,7 @@ impl ControlState {
                     timeout: le16(&payload[8..]),
                     instant: le16(&payload[10..]),
                 })?;
+                self.waiting &= !PARAMETERS;
                 self.on_peer_conn_update();
                 return Ok(ControlAction::None);
             }
@@ -766,6 +866,7 @@ impl ControlState {
             }
             0x07 => {
                 exact_len(payload, 2)?;
+                self.rejected(payload[1]);
                 // LL_UNKNOWN_RSP naming 0x16 ends a PHY procedure we started
                 // (Core 5.4 Vol 6 Part B 5.1.10): the peer cannot run it.
                 if self.phy_state == PhyState::ReqSent && payload[1] == 0x16 {
@@ -787,6 +888,7 @@ impl ControlState {
                 features.copy_from_slice(&payload[1..9]);
                 self.peer_features = Some(features);
                 if opcode == 0x09 {
+                    self.waiting &= !(CENTRAL_FEATURES | PERIPHERAL_FEATURES);
                     return Ok(ControlAction::None);
                 }
                 // Only the features the owner explicitly enabled in
@@ -810,6 +912,7 @@ impl ControlState {
             }
             0x0d => {
                 exact_len(payload, 2)?; // LL_REJECT_IND.
+                self.waiting &= !PARAMETERS;
                 self.fail_conn_param(payload[1]);
                 return Ok(ControlAction::None);
             }
@@ -839,6 +942,7 @@ impl ControlState {
                 // LL_REJECT_EXT_IND naming 0x16 ends a PHY procedure we
                 // started; its reason is the Host completion status.
                 exact_len(payload, 3)?;
+                self.rejected(payload[1]);
                 if self.phy_state == PhyState::ReqSent && payload[1] == 0x16 {
                     self.phy_state = PhyState::Idle;
                     self.phy_status = Some(payload[2]);
@@ -869,6 +973,7 @@ impl ControlState {
                 }
                 exact_len(payload, 9)?;
                 let peer = LengthParams::from_octets(&payload[1..9]).ok_or(ConnError::Length)?;
+                self.waiting &= !LENGTH;
                 self.data_length.clear_awaiting_rsp();
                 self.data_length.on_peer_length(peer);
                 return Ok(ControlAction::None);
@@ -918,6 +1023,7 @@ impl ControlState {
                 // Vol 6 Part B 2.4.2.23 reserves it). The procedure completes
                 // on receipt.
                 if payload[1] == 0 && payload[2] == 0 {
+                    self.waiting &= !PHY;
                     self.phy_update_rx += 1;
                     // Notify only a Host-initiated procedure: no PHY changed.
                     if self.phy_state == PhyState::ReqSent {
@@ -933,6 +1039,7 @@ impl ControlState {
                     self.phy_invalid += 1;
                     return Ok(ControlAction::None);
                 }
+                self.waiting &= !PHY;
                 self.phy_update_rx += 1;
                 self.phy_may_tx_1m = update.s_to_m == 1;
                 self.phy_state = PhyState::UpdatePending;
@@ -1043,6 +1150,82 @@ mod tests {
             ControlAction::Reply(pdu) => pdu,
             _ => panic!("expected reply"),
         }
+    }
+
+    #[test]
+    fn procedure_deadline_tracks_only_outstanding_responses() {
+        let mut conn = connection();
+        let mut ctrl = ControlState::new();
+        ctrl.local_features = feature_bits(&[FEATURE_LE_DATA_LENGTH_EXTENSION]);
+        let supervision = 55_000_000;
+        let idle = (supervision, CloseCause::SupervisionTimeout);
+        let deadline = |c: &ControlState| c.link_deadline(supervision, true);
+
+        // A response alone cannot arm T_PRT. An unrelated incoming request
+        // cannot satisfy ours, even when it also supplies the peer features.
+        ctrl.control_queued(0x09, 0);
+        assert_eq!(deadline(&ctrl), idle);
+        ctrl.control_queued(0x0e, 1);
+        ctrl.on_pdu(&mut conn, ControlPdu::feature_req([0; 8]).as_bytes(), LOCAL)
+            .unwrap();
+        assert_eq!(deadline(&ctrl), (40_000_001, CloseCause::ProcedureTimeout));
+        ctrl.control_queued(0x09, 10);
+        assert_eq!(deadline(&ctrl).0, 40_000_010);
+
+        // A second compatible procedure restarts the shared timer. A valid
+        // reply for the first one must leave the second one running.
+        let req = ctrl.length_request();
+        ctrl.control_queued(0x14, 100);
+        ctrl.on_pdu(&mut conn, ControlPdu::feature_rsp([0; 8]).as_bytes(), LOCAL)
+            .unwrap();
+        ctrl.on_pdu(&mut conn, req.as_bytes(), LOCAL).unwrap();
+        assert!(ctrl.on_pdu(&mut conn, &[0x15], LOCAL).is_err());
+        assert_eq!(deadline(&ctrl), (40_000_100, CloseCause::ProcedureTimeout));
+        let rsp = ControlPdu::length_rsp(ctrl.data_length.local_params());
+        ctrl.on_pdu(&mut conn, rsp.as_bytes(), LOCAL).unwrap();
+        assert_eq!(deadline(&ctrl), idle);
+        assert!(!ctrl.data_length.awaiting_rsp());
+    }
+
+    #[test]
+    fn procedure_rejects_only_finish_the_named_exchange() {
+        let mut conn = connection();
+        for reject in [&[0x07, 0x14][..], &[0x11, 0x14, 0x1a]] {
+            let mut ctrl = ControlState::new();
+            ctrl.length_request();
+            ctrl.control_queued(0x14, 1);
+            ctrl.on_pdu(&mut conn, &[0x07, 0x08], LOCAL).unwrap();
+            assert!(ctrl.data_length.awaiting_rsp());
+            ctrl.on_pdu(&mut conn, reject, LOCAL).unwrap();
+            assert!(!ctrl.data_length.awaiting_rsp());
+            assert_eq!(
+                ctrl.link_deadline(41_000_000, true).1,
+                CloseCause::SupervisionTimeout
+            );
+        }
+    }
+
+    #[test]
+    fn procedure_deadline_is_independent_of_other_timers_and_instants() {
+        let mut ctrl = ControlState::new();
+        ctrl.control_queued(0x08, 0);
+        ctrl.control_queued(0x00, 500);
+        ctrl.control_queued(0x01, 600);
+        assert_eq!(
+            ctrl.link_deadline(39_999_999, true).1,
+            CloseCause::SupervisionTimeout
+        );
+        ctrl.start_termination(39_500_000, 200);
+        assert_eq!(
+            ctrl.link_deadline(42_000_000, true),
+            (40_000_000, CloseCause::ProcedureTimeout)
+        );
+        ctrl.on_pdu(&mut connection(), &[0x07, 0x08], LOCAL)
+            .unwrap();
+        assert_eq!(
+            ctrl.link_deadline(42_000_000, true),
+            (41_500_000, CloseCause::Termination)
+        );
     }
 
     #[test]

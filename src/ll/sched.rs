@@ -61,6 +61,7 @@ impl WorkId {
 pub enum CloseCause {
     EstablishmentTimeout,
     SupervisionTimeout,
+    ProcedureTimeout,
     Termination,
     AdvanceError,
     InvalidWindow,
@@ -71,8 +72,9 @@ impl CloseCause {
         match self {
             Self::EstablishmentTimeout | Self::AdvanceError | Self::InvalidWindow => 0x3e,
             Self::SupervisionTimeout => 0x08,
-            // No ACK for LL_TERMINATE_IND within T_terminate: receipt unconfirmed.
-            Self::Termination => 0x22,
+            // Both an unanswered LL procedure and an unacknowledged local
+            // termination report LL Response Timeout to the Host.
+            Self::ProcedureTimeout | Self::Termination => 0x22,
         }
     }
 }

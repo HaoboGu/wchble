@@ -3369,6 +3369,28 @@ fn drain_controller(runner: &mut SoftRunner) {
 }
 
 #[test]
+fn procedure_timeout_reports_disconnect_and_retires_pending_keys() {
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut runner = SoftRunner::new();
+    open(&mut runner);
+    let key = runner.bridge.link_key();
+    runner.ltk_reply[0] = Some((key, LtkReply::Key([0x55; 16])));
+    runner.connection_closed_on(
+        key,
+        crate::ll::sched::CloseCause::ProcedureTimeout.default_reason(),
+    );
+    assert!(runner.ltk_reply[0].is_none());
+    assert!(runner.pump_once());
+    let event = transport::try_receive_controller_packet().unwrap();
+    assert_eq!(event.payload(), &[0x05, 4, 0, 1, 0, 0x22]);
+    assert!(!runner.pump_once());
+    open(&mut runner);
+    assert_ne!(runner.bridge.link_key(), key);
+    assert!(runner.take_ltk_reply().is_none());
+}
+
+#[test]
 fn ltk_reply_does_not_survive_disconnect_and_reconnect() {
     let _guard = test_lock();
     transport::drain_channels_for_test();
