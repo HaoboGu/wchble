@@ -670,6 +670,280 @@ fn background(start: u32, end: u32, exit: u32) -> BackgroundWindow {
     }
 }
 
+#[test]
+fn background_cannot_run_past_a_link_deadline_before_prepare() {
+    let mut table = LinkTable::<FakeLink, 1>::new(GUARD);
+    let cause = CloseCause::SupervisionTimeout;
+    let id = table
+        .insert(FakeLink::new(5_000, 6_000, 7_000, 1_500).expiry(cause, 1_500))
+        .unwrap();
+    let work = table
+        .insert_background(background(1_000, 2_000, 100), 0)
+        .unwrap();
+    assert_eq!(
+        table.select(1_000, 10_000),
+        Decision::Idle { until_us: 1_500 }
+    );
+    assert_eq!(
+        table.select(1_500, 10_000),
+        Decision::Close {
+            id,
+            cause,
+            reason: 0x08
+        }
+    );
+    // The closing link no longer constrains the remaining fragment.
+    let Decision::RunBackground { ticket, .. } = table.select(1_500, 10_000) else {
+        panic!("deferred work was lost");
+    };
+    assert_eq!(ticket.id(), work);
+    table.begin_background(ticket, 1_500).unwrap();
+}
+
+#[test]
+fn background_begin_rechecks_the_deadline_of_a_new_link() {
+    let mut table = LinkTable::<FakeLink, 1>::new(GUARD);
+    table
+        .insert_background(background(1_000, 2_000, 100), 0)
+        .unwrap();
+    let Decision::RunBackground { ticket, .. } = table.select(1_000, 10_000) else {
+        panic!("expected background run");
+    };
+    // Only the exit cost crosses this deadline.
+    table
+        .insert(
+            FakeLink::new(5_000, 6_000, 7_000, 2_099).expiry(CloseCause::SupervisionTimeout, 2_099),
+        )
+        .unwrap();
+    assert_eq!(
+        table.begin_background(ticket, 1_010),
+        Err(BeginError::Expired)
+    );
+    assert_eq!(
+        table.begin_background(ticket, 1_010),
+        Err(BeginError::StaleTicket)
+    );
+    assert_eq!(
+        table.select(1_010, 10_000),
+        Decision::Idle { until_us: 2_099 }
+    );
+}
+
+#[cfg(not(single_link))]
+#[test]
+fn earliest_active_prepare_ignores_closing_links_across_wrap() {
+    let mut table = table();
+    assert_eq!(table.earliest_active_prepare(), None);
+    let later = insert(&mut table, FakeLink::new(100, 200, 300, 500));
+    let deadline = u32::MAX - 200;
+    let first = insert(
+        &mut table,
+        FakeLink::new(u32::MAX - 100, 0, 50, deadline)
+            .expiry(CloseCause::SupervisionTimeout, deadline),
+    );
+    assert_eq!(table.earliest_active_prepare(), Some(u32::MAX - 100));
+    assert!(matches!(table.select(deadline, 1_000), Decision::Close { id, .. } if id == first));
+    assert_eq!(table.earliest_active_prepare(), Some(100));
+    table.remove(later).unwrap();
+    assert_eq!(table.earliest_active_prepare(), None);
+}
+
+#[cfg(not(single_link))]
+#[test]
+fn all_background_kinds_respect_the_deadline_of_a_later_link() {
+    for kind in [
+        BackgroundKind::Advertising,
+        BackgroundKind::Scanning,
+        BackgroundKind::Application,
+    ] {
+        let mut table = table();
+        insert(&mut table, FakeLink::new(3_000, 4_000, 5_000, 50_000));
+        insert(
+            &mut table,
+            FakeLink::new(6_000, 7_000, 8_000, 2_099).expiry(CloseCause::SupervisionTimeout, 2_099),
+        );
+        assert_eq!(table.earliest_active_prepare(), Some(3_000));
+        table
+            .insert_background(
+                BackgroundWindow {
+                    kind,
+                    ..background(1_000, 2_000, 100)
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            table.select(1_000, 10_000),
+            Decision::Idle { until_us: 2_099 }
+        );
+    }
+}
+
+fn application_window() -> BackgroundWindow {
+    BackgroundWindow {
+        kind: BackgroundKind::Application,
+        ..background(1_000, 2_000, 100)
+    }
+}
+
+#[test]
+fn waiting_for_an_application_window_respects_both_budget_and_expiry() {
+    let mut table = LinkTable::<FakeLink, 1>::new(GUARD);
+    table.insert_background(application_window(), 0).unwrap();
+    table
+        .insert(
+            FakeLink::new(3_000, 4_000, 5_000, 900).expiry(CloseCause::EstablishmentTimeout, 900),
+        )
+        .unwrap();
+    assert_eq!(table.select(0, 800), Decision::Idle { until_us: 800 });
+    assert_eq!(table.select(800, 10_000), Decision::Idle { until_us: 900 });
+}
+
+#[test]
+fn application_begin_rechecks_a_shortened_deadline_across_wrap() {
+    let mut table = LinkTable::<FakeLink, 1>::new(GUARD);
+    let now = u32::MAX - 999;
+    let id = table.insert(FakeLink::new(500, 600, 700, 900)).unwrap();
+    let window = BackgroundWindow {
+        kind: BackgroundKind::Application,
+        ..background(now, u32::MAX - 99, 100)
+    };
+    table.insert_background(window, now).unwrap();
+    let Decision::RunBackground { ticket, .. } = table.select(now, 1_000) else {
+        panic!("expected application window across wrap");
+    };
+    assert_eq!(ticket.hard_end_us(), 0);
+    table.link_mut(id).unwrap().window.deadline_us = u32::MAX;
+    assert_eq!(
+        table.begin_background(ticket, now),
+        Err(BeginError::Expired)
+    );
+    assert_eq!(
+        table.select(now, 1_000),
+        Decision::Idle { until_us: u32::MAX }
+    );
+}
+
+#[test]
+fn application_can_confirm_idle_exactly_at_a_link_deadline() {
+    let mut table = LinkTable::<FakeLink, 1>::new(GUARD);
+    let cause = CloseCause::Termination;
+    let id = table
+        .insert(FakeLink::new(2_100 + GUARD, 3_000, 4_000, 2_100).expiry(cause, 2_100))
+        .unwrap();
+    table.insert_background(application_window(), 0).unwrap();
+    assert_eq!(
+        table.select(1_000, 2_099),
+        Decision::Idle { until_us: 2_099 }
+    );
+    let Decision::RunBackground { ticket, window } = table.select(1_000, 10_000) else {
+        panic!("exact fit rejected");
+    };
+    assert_eq!(window.kind, BackgroundKind::Application);
+    assert_eq!(ticket.end_us(), 2_000);
+    assert_eq!(ticket.hard_end_us(), 2_100);
+    table.begin_background(ticket, 1_000).unwrap();
+    assert_eq!(
+        table.complete_background(
+            ticket,
+            EventOutcome::Done {
+                consumed_event: false,
+                idle_at_us: 2_100,
+            }
+        ),
+        Ok(CompleteResult::Released {
+            consumed_event: false
+        })
+    );
+    assert_eq!(table.overruns(), 0);
+    assert_eq!(
+        table.select(2_100, 10_000),
+        Decision::Close {
+            id,
+            cause,
+            reason: 0x22
+        }
+    );
+}
+
+#[test]
+fn application_keeps_ownership_until_late_idle_is_confirmed() {
+    let mut table = LinkTable::<FakeLink, 1>::new(GUARD);
+    let id = table
+        .insert(FakeLink::new(2_110, 3_000, 4_000, 5_000))
+        .unwrap();
+    let work = table.insert_background(application_window(), 0).unwrap();
+    let Decision::RunBackground { ticket, .. } = table.select(1_000, 10_000) else {
+        panic!("expected application window");
+    };
+    table.begin_background(ticket, 1_000).unwrap();
+    for now in [1_500, 2_100, 2_110] {
+        assert_eq!(
+            table.select(now, 10_000),
+            Decision::Busy { until_us: 2_100 }
+        );
+    }
+    assert_eq!(table.remove_background(work), Err(RemoveError::InFlight));
+    assert_eq!(table.reset(), Err(ResetError::Busy));
+    assert_eq!(
+        table.cancel_background(ticket),
+        Err(CompleteError::NotInFlight)
+    );
+    let done = EventOutcome::Done {
+        consumed_event: false,
+        idle_at_us: 2_120,
+    };
+    assert_eq!(
+        table.complete_background(ticket, done),
+        Ok(CompleteResult::Overrun {
+            consumed_event: false,
+            actual_end_us: 2_120,
+        })
+    );
+    assert_eq!(
+        table.complete_background(ticket, done),
+        Err(CompleteError::StaleTicket)
+    );
+    assert_eq!(table.overruns(), 1);
+    // Guard from the actual release, even though preparation is already due.
+    assert_eq!(
+        table.select(2_120, 10_000),
+        Decision::Idle { until_us: 2_130 }
+    );
+    assert!(
+        matches!(table.select(2_130, 10_000), Decision::Run { ticket, .. } if ticket.id() == id)
+    );
+}
+
+#[test]
+fn unconfirmed_application_stop_blocks_dispatch_until_recovery() {
+    let mut table = LinkTable::<FakeLink, 1>::new(GUARD);
+    table.insert_background(application_window(), 0).unwrap();
+    let Decision::RunBackground { ticket, .. } = table.select(1_000, 10_000) else {
+        panic!("expected application window");
+    };
+    table.begin_background(ticket, 1_000).unwrap();
+    assert_eq!(
+        table.complete_background(ticket, EventOutcome::StopUnconfirmed),
+        Ok(CompleteResult::Faulted)
+    );
+    assert_eq!(table.select(2_200, 10_000), Decision::Faulted);
+    assert_eq!(table.cancel_background(ticket), Err(CompleteError::Faulted));
+    assert_eq!(table.reset(), Err(ResetError::Faulted));
+    table.recover_quiescent(2_300).unwrap();
+    // A failed one-shot is consumed. New work observes the recovery guard.
+    let next = table
+        .insert_background(background(2_300, 2_800, 100), 2_300)
+        .unwrap();
+    assert_eq!(
+        table.select(2_300, 10_000),
+        Decision::Idle { until_us: 2_310 }
+    );
+    assert!(
+        matches!(table.select(2_310, 10_000), Decision::RunBackground { ticket, .. } if ticket.id() == next)
+    );
+}
+
 #[cfg(not(single_link))]
 #[test]
 fn background_runs_only_before_the_next_link_prepare() {
