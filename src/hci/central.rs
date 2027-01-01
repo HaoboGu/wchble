@@ -41,13 +41,13 @@ const IDLE_SLICE_US: u32 = 5_000;
 const CONNECT_IND_LEN: usize = 36;
 /// `T_IFS` (150 µs) + LE 1M airtime for `CONNECT_IND` (10 framing octets + 34 payload octets).
 const CONNECT_IND_END_US: u32 = 150 + 80 + 8 * (CONNECT_IND_LEN as u32 - 2);
-/// Minimum margin before `hard_end_us` required to submit `CONNECT_IND`,
-/// covering the full unconfirmed airtime wait (`CONNECT_IND_END_US + 8`) plus
-/// stop overhead.
-const CONNECT_IND_STOP_RESERVE_US: u32 = CONNECT_IND_END_US + 8 + 64;
-/// Exit allowance reserved after an initiating scan fragment so an unconfirmed
-/// `CONNECT_IND` turnaround + radio stop never overruns `hard_end_us`.
+/// Floor for the exit allowance reserved after an initiating scan fragment:
+/// covers `T_IFS` + `CONNECT_IND` airtime (`CONNECT_IND_END_US + 8`) plus stop
+/// overhead; backends with longer completion waits report a larger value via
+/// [`LinkRadio::connect_ind_exit_us`].
 const INITIATE_EXIT_US: u32 = CONNECT_IND_END_US + 8 + 240;
+/// Default worst-case initiating exit allowance matching [`LinkRadio::connect_ind_exit_us`].
+const DEFAULT_INITIATE_EXIT_US: u32 = 1_000;
 const CONNECT_CHANNEL_MAP: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x1f];
 const HCI_HARDWARE_FAILURE: u8 = 0x03;
 
@@ -58,7 +58,7 @@ pub const MAX_DURATION_US: u32 = i32::MAX as u32;
 /// Maximum single-channel scan/initiate RX slice that leaves room for capture
 /// timeout and radio exit within [`MAX_DURATION_US`].
 pub const MAX_SCAN_WINDOW_US: u32 =
-    MAX_DURATION_US - (SCAN_CAPTURE_TIMEOUT_US + 200 + INITIATE_EXIT_US);
+    MAX_DURATION_US - (SCAN_CAPTURE_TIMEOUT_US + 200 + DEFAULT_INITIATE_EXIT_US);
 
 #[derive(Clone, Copy)]
 struct SlotRecord {
@@ -623,10 +623,11 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
             } else if state.bg_work.is_none() && state.next_scan.is_none() {
                 let overhead = SCAN_CAPTURE_TIMEOUT_US + 200;
                 let exit_us = if can_connect {
-                    INITIATE_EXIT_US
+                    radio.connect_ind_exit_us().max(INITIATE_EXIT_US)
                 } else {
                     SCAN_EXIT_US
                 };
+                let max_window = MAX_DURATION_US.saturating_sub(overhead.saturating_add(exit_us));
                 let mut rx_us = if hci_window_us == 0 {
                     config.scan_window_us
                 } else {
@@ -634,8 +635,9 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                         .saturating_sub(state.scan_window_elapsed_us)
                         .max(1)
                         .min(config.scan_window_us)
-                };
-                let mut fits = true;
+                }
+                .min(max_window.max(1));
+                let mut fits = max_window > 0;
                 let mut end_us = now.wrapping_add(rx_us + overhead);
 
                 if can_connect {
@@ -684,8 +686,11 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                                         fits = false;
                                     } else {
                                         end_us = now.wrapping_add(max_end_span);
-                                        rx_us =
-                                            rx_us.min(max_end_span.saturating_sub(overhead).max(1));
+                                        rx_us = if can_connect {
+                                            rx_us.min(max_end_span)
+                                        } else {
+                                            rx_us.min(max_end_span.saturating_sub(overhead).max(1))
+                                        };
                                     }
                                 }
                             }
@@ -1646,15 +1651,14 @@ where
                 init.target_matches(own_random, own_addr, target_random, adv_addr, target)
             }
         };
+        let connect_exit_us = radio.connect_ind_exit_us().max(INITIATE_EXIT_US);
         if (pdu_type == 0x00 || target_addr.is_some())
             && init.adv_matches(soft, adv_random, adv_addr)
             && target_ok
             && !reached(packet.end, init.deadline_us)
             && !reached(clock.now_us(), init.deadline_us)
-            && !reached(
-                packet.end.wrapping_add(CONNECT_IND_STOP_RESERVE_US),
-                hard_end_us,
-            )
+            && !reached(packet.end, hard_end_us)
+            && hard_end_us.wrapping_sub(packet.end) >= connect_exit_us
         {
             let use_chsel = (header & 0x20 != 0) && local_csa2;
             let mut ind_header = (tx.0[0] & !0xa0) | if adv_random { 0x80 } else { 0 };
@@ -1840,6 +1844,7 @@ mod tests {
 
                 let res = &mut *runner.resources;
                 let soft = unsafe { res.soft.assume_init_mut() };
+                let hard_end = 5_000 + radio.connect_ind_exit_us().max(INITIATE_EXIT_US);
                 let out = run_scan_fragment(
                     &mut radio,
                     &clock,
@@ -1850,7 +1855,7 @@ mod tests {
                     38,
                     1_000,
                     5_000,
-                    5_000 + INITIATE_EXIT_US,
+                    hard_end,
                     FEATURES,
                     init.as_mut(),
                 );
@@ -3048,6 +3053,7 @@ mod tests {
 
             let res = &mut *runner.resources;
             let soft = unsafe { res.soft.assume_init_mut() };
+            let hard_end = 5_000 + radio.connect_ind_exit_us().max(INITIATE_EXIT_US);
             let out = run_scan_fragment(
                 &mut radio,
                 &clock,
@@ -3058,7 +3064,7 @@ mod tests {
                 38,
                 1_000,
                 5_000,
-                5_000 + INITIATE_EXIT_US,
+                hard_end,
                 FEATURES,
                 init.as_mut(),
             );
@@ -4679,5 +4685,421 @@ mod tests {
                 cfg,
             )
         };
+    }
+
+    #[test]
+    fn scheduled_backend_timeout_consumes_connect_once_without_retrying_peer_b() {
+        use crate::rf::{Radio, RfCallback, RxState};
+
+        struct TimeoutAfterSubmitRadio {
+            inner: FakeRadio,
+            timeout_once: bool,
+        }
+
+        impl Radio for TimeoutAfterSubmitRadio {
+            fn init<T: InstantUs>(&mut self, clock: &T) -> crate::Result<()> {
+                self.inner.init(clock)
+            }
+            fn recalibrate<T: InstantUs>(&mut self, clock: &T) -> crate::Result<()> {
+                self.inner.recalibrate(clock)
+            }
+            fn shut(&mut self) {
+                self.inner.shut()
+            }
+            fn set_channel(&mut self, channel: crate::rf::Channel) -> crate::Result<()> {
+                self.inner.set_channel(channel)
+            }
+            fn channel(&self) -> crate::rf::Channel {
+                self.inner.channel()
+            }
+            fn set_aa_crc(&mut self, access_address: u32, crc_init: u32) {
+                self.inner.set_aa_crc(access_address, crc_init)
+            }
+            fn set_phy(&mut self, tx: PhyMode, rx: PhyMode) {
+                self.inner.set_phy(tx, rx)
+            }
+            fn set_whiten_disabled(&mut self, disabled: bool) {
+                self.inner.set_whiten_disabled(disabled)
+            }
+            fn set_encrypt(&mut self, enabled: bool) {
+                self.inner.set_encrypt(enabled)
+            }
+            fn set_callback(&mut self, cb: Option<RfCallback>) {
+                self.inner.set_callback(cb)
+            }
+            unsafe fn tx_basic<T: InstantUs>(
+                &mut self,
+                clock: &T,
+                frame: &[u8],
+                timeout_half_us: u32,
+                start_cputime: Option<u32>,
+            ) -> crate::Result<()> {
+                unsafe {
+                    self.inner
+                        .tx_basic(clock, frame, timeout_half_us, start_cputime)
+                }
+            }
+            unsafe fn rx_basic<T: InstantUs>(
+                &mut self,
+                clock: &T,
+                rxbuf: &mut [u8],
+                window_half_us: u32,
+            ) -> crate::Result<()> {
+                unsafe { self.inner.rx_basic(clock, rxbuf, window_half_us) }
+            }
+            fn rssi(&self) -> i8 {
+                self.inner.rssi()
+            }
+            fn crc_ok(&self) -> bool {
+                self.inner.crc_ok()
+            }
+        }
+
+        // Inherits the default `LinkRadio::respond_connect_ind` implementation.
+        impl LinkRadio for TimeoutAfterSubmitRadio {
+            fn clear_rx_status(&mut self) {
+                self.inner.clear_rx_status()
+            }
+            fn rx_state(&mut self) -> RxState {
+                self.inner.rx_state()
+            }
+            fn note_capture(&mut self, now_us: u32) {
+                self.inner.note_capture(now_us)
+            }
+            fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
+                self.inner.stop(clock)
+            }
+            fn finish_rx<T: InstantUs>(&mut self, clock: &T, for_response: bool) -> bool {
+                self.inner.finish_rx(clock, for_response)
+            }
+            unsafe fn respond<T: InstantUs>(
+                &mut self,
+                clock: &T,
+                frame: &[u8],
+                start: u32,
+            ) -> crate::Result<Response> {
+                if self.timeout_once {
+                    self.timeout_once = false;
+                    // Commit the frame on air, then report post-submission Timeout.
+                    self.inner.sent.push(frame.to_vec());
+                    clock.delay_us(400);
+                    return Err(crate::Error::Timeout);
+                }
+                unsafe { self.inner.respond(clock, frame, start) }
+            }
+        }
+
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+
+        let mut slot = MaybeUninit::<CentralResources>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let (_ctrl, mut runner) = central(res);
+        setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+        setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+        let mut fal_a = vec![1];
+        fal_a.extend_from_slice(&PEER_A);
+        setup_cmd(runner.soft_mut(), 0x2011, &fal_a);
+        let mut fal_b = vec![1];
+        fal_b.extend_from_slice(&PEER_B);
+        setup_cmd(runner.soft_mut(), 0x2011, &fal_b);
+        create_conn(runner.soft_mut(), 1, [0; 6]);
+
+        let clock = FakeClock::new(0);
+        let stops = Rc::new(Cell::new(0));
+        let mut inner = FakeRadio::new(&clock, stops);
+        inner.set_primed(true);
+        inner.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+        // Peer A replies on its first event; if pending_connect had survived the
+        // Timeout, a second scan would have connected to Peer B instead.
+        inner.push(FakeRadio::frame(vec![0x01, 0x00]));
+        let mut radio = TimeoutAfterSubmitRadio {
+            inner,
+            timeout_once: true,
+        };
+
+        let mut completes = Vec::new();
+        assert_eq!(
+            unsafe {
+                runner.run(
+                    &mut radio,
+                    &clock,
+                    &mut StepIdle {
+                        clock: clock.clone(),
+                        step: |_: &mut SoftRunner| {
+                            while let Some(pkt) = transport::try_receive_controller_packet() {
+                                let b = pkt.payload();
+                                if pkt.kind == PacketKind::Event && b[0] == 0x3e && b[2] == 0x01 {
+                                    let mut addr = [0u8; 6];
+                                    addr.copy_from_slice(&b[8..14]);
+                                    completes.push((b[3], addr));
+                                }
+                            }
+                        },
+                    },
+                    &mut NoopExtras::default(),
+                    CentralConfig::new(FEATURES).with_duration_us(40_000),
+                )
+            },
+            CentralOutcome::BudgetElapsed
+        );
+        let connect_inds: Vec<_> = radio
+            .inner
+            .sent
+            .iter()
+            .filter(|f| f.len() == CONNECT_IND_LEN)
+            .cloned()
+            .collect();
+        assert_eq!(
+            connect_inds.len(),
+            1,
+            "scheduled backend Timeout after submit must consume pending_connect once"
+        );
+        assert_eq!(&connect_inds[0][8..14], &PEER_A);
+        assert_eq!(completes, vec![(0x00, PEER_A)]);
+    }
+
+    #[test]
+    fn backend_connect_ind_exit_wait_is_reserved_against_live_links_and_budget() {
+        use crate::rf::{Radio, RfCallback, RxState};
+
+        struct SlowExitRadio {
+            inner: FakeRadio,
+            exit_us: u32,
+            wait_us: u32,
+            slow_peer: [u8; 6],
+            slow_waits: usize,
+        }
+
+        impl Radio for SlowExitRadio {
+            fn init<T: InstantUs>(&mut self, clock: &T) -> crate::Result<()> {
+                self.inner.init(clock)
+            }
+            fn recalibrate<T: InstantUs>(&mut self, clock: &T) -> crate::Result<()> {
+                self.inner.recalibrate(clock)
+            }
+            fn shut(&mut self) {
+                self.inner.shut()
+            }
+            fn set_channel(&mut self, channel: crate::rf::Channel) -> crate::Result<()> {
+                self.inner.set_channel(channel)
+            }
+            fn channel(&self) -> crate::rf::Channel {
+                self.inner.channel()
+            }
+            fn set_aa_crc(&mut self, access_address: u32, crc_init: u32) {
+                self.inner.set_aa_crc(access_address, crc_init)
+            }
+            fn set_phy(&mut self, tx: PhyMode, rx: PhyMode) {
+                self.inner.set_phy(tx, rx)
+            }
+            fn set_whiten_disabled(&mut self, disabled: bool) {
+                self.inner.set_whiten_disabled(disabled)
+            }
+            fn set_encrypt(&mut self, enabled: bool) {
+                self.inner.set_encrypt(enabled)
+            }
+            fn set_callback(&mut self, cb: Option<RfCallback>) {
+                self.inner.set_callback(cb)
+            }
+            unsafe fn tx_basic<T: InstantUs>(
+                &mut self,
+                clock: &T,
+                frame: &[u8],
+                timeout_half_us: u32,
+                start_cputime: Option<u32>,
+            ) -> crate::Result<()> {
+                unsafe {
+                    self.inner
+                        .tx_basic(clock, frame, timeout_half_us, start_cputime)
+                }
+            }
+            unsafe fn rx_basic<T: InstantUs>(
+                &mut self,
+                clock: &T,
+                rxbuf: &mut [u8],
+                window_half_us: u32,
+            ) -> crate::Result<()> {
+                unsafe { self.inner.rx_basic(clock, rxbuf, window_half_us) }
+            }
+            fn rssi(&self) -> i8 {
+                self.inner.rssi()
+            }
+            fn crc_ok(&self) -> bool {
+                self.inner.crc_ok()
+            }
+        }
+
+        impl LinkRadio for SlowExitRadio {
+            fn clear_rx_status(&mut self) {
+                self.inner.clear_rx_status()
+            }
+            fn rx_state(&mut self) -> RxState {
+                self.inner.rx_state()
+            }
+            fn note_capture(&mut self, now_us: u32) {
+                self.inner.note_capture(now_us)
+            }
+            fn stop<T: InstantUs>(&mut self, clock: &T) -> bool {
+                self.inner.stop(clock)
+            }
+            fn finish_rx<T: InstantUs>(&mut self, clock: &T, for_response: bool) -> bool {
+                self.inner.finish_rx(clock, for_response)
+            }
+            fn connect_ind_exit_us(&self) -> u32 {
+                self.exit_us
+            }
+            unsafe fn respond_connect_ind<T: InstantUs>(
+                &mut self,
+                clock: &T,
+                frame: &[u8],
+                rx_end_us: u32,
+            ) -> crate::Result<Response> {
+                if frame.len() == CONNECT_IND_LEN && frame[8..14] == self.slow_peer {
+                    self.slow_waits += 1;
+                    self.inner.sent.push(frame.to_vec());
+                    clock.delay_us(self.wait_us);
+                    return Ok(Response::Unconfirmed);
+                }
+                unsafe { self.inner.respond_connect_ind(clock, frame, rx_end_us) }
+            }
+        }
+
+        let _guard = crate::hci::test_lock::lock();
+
+        // 1) Finite budget shorter than the backend's connect_ind_exit_us (5 ms):
+        //    no initiating scan is armed, so the finite run cannot be overrun.
+        {
+            transport::drain_channels_for_test();
+            let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+            let res = CentralResources::init_in_place(&mut slot);
+            let (_ctrl, mut runner) = central(res);
+            setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+            setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+            create_conn(runner.soft_mut(), 0, PEER_A);
+
+            let clock = FakeClock::new(0);
+            let stops = Rc::new(Cell::new(0));
+            let mut inner = FakeRadio::new(&clock, stops);
+            inner.set_primed(true);
+            inner.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+            let mut radio = SlowExitRadio {
+                inner,
+                exit_us: 5_000,
+                wait_us: 4_500,
+                slow_peer: PEER_A,
+                slow_waits: 0,
+            };
+
+            assert_eq!(
+                unsafe {
+                    runner.run(
+                        &mut radio,
+                        &clock,
+                        &mut StepIdle {
+                            clock: clock.clone(),
+                            step: |_: &mut SoftRunner| {},
+                        },
+                        &mut NoopExtras::default(),
+                        CentralConfig::new(FEATURES).with_duration_us(4_000),
+                    )
+                },
+                CentralOutcome::BudgetElapsed
+            );
+            assert!(
+                radio.inner.windows_armed.is_empty(),
+                "must not arm initiating scan when budget is shorter than connect_ind_exit_us"
+            );
+            let links = unsafe { runner.resources.links.assume_init_ref() };
+            assert_eq!(links.overruns(), 0);
+        }
+
+        // 2) Live link on multi-link with a 5 ms backend exit reservation and a
+        //    4.5 ms completion wait: PEER_B initiates inside the gap with 0 overruns.
+        if MAX_LINKS >= 2 {
+            transport::drain_channels_for_test();
+            let mut slot = MaybeUninit::<CentralResources>::uninit();
+            let res = CentralResources::init_in_place(&mut slot);
+            let (_ctrl, mut runner) = central(res);
+            setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+            setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+            // Link 0 with 15 ms (12 slots) interval.
+            let mut p = Vec::with_capacity(25);
+            p.extend_from_slice(&0x0010u16.to_le_bytes());
+            p.extend_from_slice(&0x0010u16.to_le_bytes());
+            p.push(0);
+            p.push(1);
+            p.extend_from_slice(&PEER_A);
+            p.push(1);
+            p.extend_from_slice(&12u16.to_le_bytes());
+            p.extend_from_slice(&12u16.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&40u16.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            setup_cmd(runner.soft_mut(), 0x200d, &p);
+
+            let clock = FakeClock::new(0);
+            let stops = Rc::new(Cell::new(0));
+            let mut inner = FakeRadio::new(&clock, stops);
+            inner.set_primed(true);
+            inner.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+            inner.push(FakeRadio::frame(vec![0x01, 0x00]));
+            inner.push(FakeRadio::frame(adv_ind(PEER_B, true)));
+            for _ in 0..8 {
+                inner.push(FakeRadio::frame(vec![0x01, 0x00]));
+            }
+            let mut radio = SlowExitRadio {
+                inner,
+                exit_us: 5_000,
+                wait_us: 4_500,
+                slow_peer: PEER_B,
+                slow_waits: 0,
+            };
+
+            let mut handles = Vec::new();
+            let mut second_issued = false;
+            assert_eq!(
+                unsafe {
+                    runner.run(
+                        &mut radio,
+                        &clock,
+                        &mut StepIdle {
+                            clock: clock.clone(),
+                            step: |soft: &mut SoftRunner| {
+                                while let Some(pkt) = transport::try_receive_controller_packet() {
+                                    let b = pkt.payload();
+                                    if pkt.kind == PacketKind::Event
+                                        && b[0] == 0x3e
+                                        && b[2] == 0x01
+                                        && b[3] == 0x00
+                                    {
+                                        handles.push(u16::from_le_bytes([b[4], b[5]]));
+                                        if !second_issued {
+                                            second_issued = true;
+                                            create_conn(soft, 0, PEER_B);
+                                        }
+                                    }
+                                }
+                            },
+                        },
+                        &mut NoopExtras::default(),
+                        CentralConfig::new(FEATURES).with_duration_us(80_000),
+                    )
+                },
+                CentralOutcome::BudgetElapsed
+            );
+            assert_eq!(
+                radio.slow_waits, 1,
+                "PEER_B should have taken the 4.5 ms wait"
+            );
+            assert_eq!(handles.len(), 2);
+            let links = unsafe { runner.resources.links.assume_init_ref() };
+            assert_eq!(
+                links.overruns(),
+                0,
+                "slow backend connect_ind_exit_us must prevent overrunning a surviving link"
+            );
+        }
     }
 }

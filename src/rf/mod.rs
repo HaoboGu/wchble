@@ -229,14 +229,29 @@ pub trait LinkRadio: Radio {
         false
     }
 
+    /// Worst-case microseconds from `rx_end_us` through [`Self::respond_connect_ind`]
+    /// (including response lead / `T_IFS`, completion-wait timeout, and any
+    /// unconfirmed airtime wait) and the caller's trailing [`Self::stop`].
+    ///
+    /// Runners reserve at least this duration after an initiating scan window so
+    /// a slow or timed-out `CONNECT_IND` cannot overrun a surviving link's
+    /// preparation point or a finite run's budget. The 1,000 µs default covers
+    /// all built-in LE 1M backends (CH592, CH573, CH583, CH585, CH32V208).
+    fn connect_ind_exit_us(&self) -> u32 {
+        1_000
+    }
+
     /// Transmit `CONNECT_IND` in response to a connectable advertising PDU
     /// ending at `rx_end_us`.
     ///
     /// Defaults to [`Self::respond`] scheduled at
-    /// `rx_end_us + self.response_lead_us()`. Backends whose LLE starts
-    /// `CONNECT_IND` at hardware T_IFS from an active RX window override this
-    /// alongside [`Self::keep_rx_for_initiate`], returning
-    /// [`Response::Unconfirmed`] if completion timed out after TX was submitted.
+    /// `rx_end_us + self.response_lead_us()`, mapping a post-submission
+    /// [`Error::Timeout`] to [`Response::Unconfirmed`] so callers consume the
+    /// pending connection request once instead of retrying with another peer.
+    /// Backends whose LLE starts `CONNECT_IND` at hardware T_IFS from an active
+    /// RX window (or whose [`Self::respond`] uses a longer completion guard)
+    /// override this alongside [`Self::keep_rx_for_initiate`] /
+    /// [`Self::connect_ind_exit_us`].
     ///
     /// # Safety
     /// Same DMA lifetime and `stop` obligations as [`Self::respond`].
@@ -248,7 +263,11 @@ pub trait LinkRadio: Radio {
     ) -> Result<Response> {
         let start = rx_end_us.wrapping_add(self.response_lead_us());
         // SAFETY: forwarded from the caller.
-        unsafe { self.respond(clock, frame, start) }
+        match unsafe { self.respond(clock, frame, start) } {
+            Ok(resp) => Ok(resp),
+            Err(Error::Timeout) => Ok(Response::Unconfirmed),
+            Err(err) => Err(err),
+        }
     }
 }
 
