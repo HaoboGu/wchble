@@ -236,7 +236,8 @@ pub trait LinkRadio: Radio {
     /// Runners reserve at least this duration after an initiating scan window so
     /// a slow or timed-out `CONNECT_IND` cannot overrun a surviving link's
     /// preparation point or a finite run's budget. The 1,000 µs default covers
-    /// all built-in LE 1M backends (CH592, CH573, CH583, CH585, CH32V208).
+    /// CH592, CH583, and CH585; backends with longer completion or DMA-drain
+    /// waits (e.g. CH32V208, CH573) override this method.
     fn connect_ind_exit_us(&self) -> u32 {
         1_000
     }
