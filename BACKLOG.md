@@ -1,6 +1,6 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2027-01-01T17:02:10+08:00"
+updated_at: "2027-01-01T18:45:12+08:00"
 ---
 
 # wchble BLE bring-up backlog
@@ -575,12 +575,11 @@ need, hardware or size scheme unblocks them.
 
 ### CH585 resource profiles (PR #131)
 
-- Repeat the [serialized write and notification test](docs/resource-profiles.md#ch585-board-results-for-pr-131)
-  in L1, L2, L2, L1 order, with L0 as the reference. Keep the compiler,
-  packet pool, placement, peer and 30 ms interval fixed across L1 and L2.
-  Record exact delivery, throughput, p50/p95/p99, response-to-notification
-  event gaps, backpressure and supervision loss. Measure peak stack headroom
-  and calibrated T_IFS separately before changing defaults.
+- The [six-run CH585 comparison](docs/resource-profiles.md#two-credit-ch585-board-comparison)
+  recovered default throughput within 1.2% using two TX credits for serialized
+  writes and notifications. Keep `paired-tx` opt-in. Measure peak stack use
+  and calibrated T_IFS before changing defaults. Recheck the 25600 B static
+  RAM limit on toolchain changes, as the measured build leaves 4 B.
 - S0/S1 (privacy), CP (dual role) and HID passed the applicable build checks.
   Board tests were blocked by occupied persistent bond slots. Use isolated
   storage or a dedicated test board before running these four images.
