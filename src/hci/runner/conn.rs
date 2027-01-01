@@ -198,6 +198,12 @@ impl SoftRunner {
         self.privacy.fal_contains(kind, addr)
     }
 
+    /// True when address resolution is enabled and Network Privacy Mode forbids
+    /// accepting a raw identity address from `(kind, addr)` (Core Vol 6 Part B §4.7).
+    pub fn blocks_identity(&self, kind: u8, addr: [u8; 6]) -> bool {
+        self.privacy.enabled() && self.privacy.blocks_identity(kind, addr)
+    }
+
     /// `(kind, addr)` at `index`, or None. Policy-1 initiators snapshot the
     /// list so matching stays inside the RF owner's RAM-resident path.
     pub fn filter_accept_entry(&self, index: usize) -> Option<(u8, [u8; 6])> {

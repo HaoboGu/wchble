@@ -787,16 +787,20 @@ impl<L: ScheduledLink, const N: usize> LinkTable<L, N> {
                 }
             }
             // The ticket authorizes only up to the promised release; the
-            // deadline and global finish can only shorten it.
-            let hard_end = earlier(
-                earlier(
-                    candidate.window.reservation_end_us,
-                    candidate.window.deadline_us,
-                ),
-                finish,
+            // deadline and global finish can only shorten it. A link that no
+            // longer fits its own reservation or deadline is skipped, whereas a
+            // caller budget that ends before the event can finish yields
+            // `Decision::Budget` without consuming a still-reachable event.
+            let link_end = earlier(
+                candidate.window.reservation_end_us,
+                candidate.window.deadline_us,
             );
-            if !service_fits(now, candidate.window.min_service_us, hard_end) {
+            let hard_end = earlier(link_end, finish);
+            if !service_fits(now, candidate.window.min_service_us, link_end) {
                 return self.skip(candidate.id, SkipReason::ReservationBudget);
+            }
+            if !service_fits(now, candidate.window.min_service_us, hard_end) {
+                return Decision::Budget;
             }
             if self.next_run == 0 {
                 return Decision::Exhausted;
