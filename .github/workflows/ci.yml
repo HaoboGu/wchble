@@ -18,7 +18,7 @@ jobs:
       matrix:
         include:
           - profile: controller
-            features: controller
+            features: controller,hogp
           - profile: CH585 controller
             features: ch585,controller
           - profile: CH585 multi-link
