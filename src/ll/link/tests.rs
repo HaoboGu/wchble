@@ -1410,7 +1410,7 @@ fn refreshed_until_accepts_the_second_bad_crc_after_a_late_first_completion() {
 }
 
 fn queued_data_acl(tag: TxTag) -> TxAcl {
-    let mut bytes = [0u8; 251];
+    let mut bytes = [0u8; crate::hci::connection::ACL_DATA_PACKET_LENGTH];
     bytes[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
     TxAcl {
         tag,

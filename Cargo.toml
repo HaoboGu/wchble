@@ -63,7 +63,7 @@ pollster = "0.4"
 default = []
 # Select at most one chip family backend for rf::family.
 ch32v208 = []
-ch572 = []
+ch572 = ["dep:critical-section"]
 ch573 = []
 # Test-only CH573 first-RX-window register timestamps.
 ch573-window-diag = ["ch573"]

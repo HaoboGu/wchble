@@ -1,6 +1,6 @@
 ---
 created_at: "2027-01-01T11:42:56+08:00"
-updated_at: "2027-01-01T18:45:12+08:00"
+updated_at: "2027-01-01T21:45:25+08:00"
 ---
 
 # Firmware resource profiles
@@ -52,6 +52,7 @@ the same tool for CH573, CH582, CH585 and CH592.
 | `hci-compact` | Four events and one RX packet per link, one shared ACL credit and two controller-to-Host entries. Leaves packet width unchanged. |
 | `hci-compact-2tx` | Compact queues with two shared ACL credits and two TX slots per link. Leaves link count and packet width unchanged. |
 | `hci-packet-128` | 128-byte HCI packets including the four-byte ACL header, giving 124 payload bytes instead of 251. |
+| `ll-packet-128` | Selects `small-ram,hci-packet-128`, caps LL buffers at 124 plaintext bytes plus MIC and sizes the queued and pending TX ACL payloads to 124 bytes. |
 | `ch592-tifs` | CH592 response path in SRAM with the bulk LL in Flash. Preserves the normal privacy cache and control FIFO policy. |
 | `small-ram` | Compatible preset with compact queues, one link unless `dual-link` is set, smaller privacy storage and chip-specific placement and packet limits. |
 
@@ -198,3 +199,27 @@ timeouts, late TX or bridge failures. The last link used LE 1M. Its effective
 RX limit was 251 bytes for row one and 124 for rows two and three. These
 short runs cover reconnects and small transfers. Larger values, sustained
 traffic, encrypted operation and over-the-air timing need separate tests.
+
+### CH592 secure GATT
+
+The [244-byte profile](../examples/ch592-secure/README.md#encrypted-244-byte-transfers)
+keeps the 12,288 B minimum stack gap. The following release builds used
+`identity-adv,fal-filter` and the default 120 s budget. The two control
+builds retained 251-byte TX staging with the same 124-byte Host limit.
+The four-packet control failed the linker assertion. Its gap comes from
+the link map. Only linked images are eligible for board tests.
+
+| Value / Trouble packets | TX staging (B) | Static RAM (B) | Stack gap (B) |
+| --- | ---: | ---: | ---: |
+| Four bytes / 4 at `bd42936` | 251 | 13,988 | 12,636 |
+| 244 bytes / 4, control | 251 | 14,364 | 12,260 |
+| 244 bytes / 4 | 124 | 14,108 | 12,516 |
+| 244 bytes / 2, control | 251 | 13,860 | 12,764 |
+| 244 bytes / 2 | 124 | 13,604 | 13,020 |
+
+The smaller TX slots save 256 B including alignment. Reducing the
+Trouble pool from four packets to two saves another 504 B. Both linked
+DLE profiles place 4,636 B of code in SRAM. The pool holds reassembled
+packets independently of the ACL size. For users constructing `TxAcl`
+directly, size its byte array with `ACL_DATA_PACKET_LENGTH`. Selecting
+`hci-packet-128` alone leaves this staging array at 251 bytes.
