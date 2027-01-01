@@ -612,8 +612,12 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                     match control {
                         Control::Continue => {
                             let _ = links.complete(ticket, outcome);
-                            if let Some((deadline, mut until)) = idle_gap {
+                            if let Some((mut deadline, mut until)) = idle_gap {
                                 let now = clock.now_us();
+                                if let Some(prepare) = links.earliest_active_prepare() {
+                                    deadline = earlier(deadline, prepare);
+                                    until = cap_deadline(now, until, deadline);
+                                }
                                 if let Some(init) = state.initiator.as_ref() {
                                     until = cap_deadline(now, until, init.deadline_us);
                                 }
@@ -768,10 +772,16 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                     if let Some(f) = finish {
                         until = cap_deadline(now, until, f);
                     }
-                    idle.on_idle(soft, until, None);
+                    let rf_deadline = links
+                        .earliest_active_prepare()
+                        .map_or(Some(until), |p| Some(earlier(p, until)));
+                    idle.on_idle(soft, until, rf_deadline);
                 }
                 Decision::Idle { until_us } => {
                     let now = clock.now_us();
+                    let rf_deadline = links
+                        .earliest_active_prepare()
+                        .map(|p| earlier(p, until_us));
                     let mut idle_until = earlier(until_us, now.wrapping_add(IDLE_SLICE_US));
                     if want_scan {
                         if let Some((target, _)) = state.next_scan {
@@ -794,7 +804,7 @@ impl<'a, A: AesFromKey, const N: usize> CentralRunner<'a, A, N> {
                     if !reached(now, until) && until.wrapping_sub(now) >= SCAN_IDLE_US {
                         state.need_host_idle = false;
                     }
-                    idle.on_idle(soft, until, None);
+                    idle.on_idle(soft, until, rf_deadline);
                 }
                 Decision::Budget => {
                     return finish_budget(links, soft, state, radio, clock);
@@ -2802,6 +2812,116 @@ mod tests {
         );
         assert!(reconnected);
         assert!(runner.soft().bridge_slot(0).is_connected());
+    }
+
+    #[test]
+    fn idle_hook_receives_rf_deadline_while_links_active() {
+        let _guard = crate::hci::test_lock::lock();
+        transport::drain_channels_for_test();
+
+        struct DeadlineRecorder {
+            clock: FakeClock,
+            before_link: Vec<Option<u32>>,
+            during_establishing: Vec<Option<u32>>,
+            during_link: Vec<(u32, Option<u32>)>,
+            after_close: Vec<Option<u32>>,
+            phase: u8,
+            connect_issued: bool,
+            reset_issued: bool,
+        }
+
+        impl IdleHook for DeadlineRecorder {
+            fn on_idle(&mut self, soft: &mut SoftRunner, until_us: u32, deadline: Option<u32>) {
+                soft.pump_once();
+                while let Some(pkt) = transport::try_receive_controller_packet() {
+                    let b = pkt.payload();
+                    if pkt.kind != PacketKind::Event {
+                        continue;
+                    }
+                    if b[0] == 0x3e && b[2] == 0x01 && b[3] == 0x00 {
+                        self.phase = 1;
+                    } else if b[0] == 0x0e && b[3] == 0x03 && b[4] == 0x0c {
+                        self.phase = 2;
+                    }
+                }
+                match self.phase {
+                    0 if !self.connect_issued => {
+                        self.before_link.push(deadline);
+                        self.connect_issued = true;
+                        create_conn(soft, 0, PEER_A);
+                    }
+                    0 if soft.pending_connect().is_none() => {
+                        self.during_establishing.push(deadline);
+                    }
+                    0 => {}
+                    1 => {
+                        self.during_link.push((self.clock.now(), deadline));
+                        if self.during_link.len() >= 3 && !self.reset_issued {
+                            self.reset_issued = true;
+                            cmd(soft, 0x0c03, &[]);
+                        }
+                    }
+                    _ => self.after_close.push(deadline),
+                }
+                soft.pump_once();
+                let now = self.clock.now();
+                if !reached(now, until_us) {
+                    self.clock.advance(until_us.wrapping_sub(now));
+                } else {
+                    self.clock.advance(100);
+                }
+            }
+        }
+
+        let mut slot = MaybeUninit::<CentralResources<crate::crypto::Aes128, 1>>::uninit();
+        let res = CentralResources::init_in_place(&mut slot);
+        let (_ctrl, mut runner) = central(res);
+        setup_cmd(runner.soft_mut(), 0x2001, &0x001fu64.to_le_bytes());
+        setup_cmd(runner.soft_mut(), 0x2005, &OWN_ADDR);
+
+        let clock = FakeClock::new(0);
+        let stops = Rc::new(Cell::new(0));
+        let mut radio = FakeRadio::new(&clock, stops);
+        radio.set_primed(true);
+        radio.push(FakeRadio::frame(adv_ind(PEER_A, true)));
+        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+        radio.push(FakeRadio::frame(vec![0x01, 0x00]));
+
+        let mut hook = DeadlineRecorder {
+            clock: clock.clone(),
+            before_link: Vec::new(),
+            during_establishing: Vec::new(),
+            during_link: Vec::new(),
+            after_close: Vec::new(),
+            phase: 0,
+            connect_issued: false,
+            reset_issued: false,
+        };
+        let outcome = unsafe {
+            runner.run(
+                &mut radio,
+                &clock,
+                &mut hook,
+                &mut NoopExtras::default(),
+                CentralConfig::new(FEATURES).with_duration_us(120_000),
+            )
+        };
+        assert_eq!(outcome, CentralOutcome::BudgetElapsed);
+        assert!(!hook.before_link.is_empty());
+        assert!(hook.before_link.iter().all(Option::is_none));
+        assert!(!hook.during_establishing.is_empty());
+        assert!(hook.during_establishing.iter().all(Option::is_some));
+        assert!(hook.during_link.len() >= 3);
+        for &(now, deadline) in &hook.during_link {
+            let d = deadline.expect("active link idle gap must carry an RF deadline");
+            let remaining = d.wrapping_sub(now);
+            assert!(
+                remaining <= 105_000,
+                "RF deadline exceeds 100 ms connection interval: {remaining} µs"
+            );
+        }
+        assert!(!hook.after_close.is_empty());
+        assert!(hook.after_close.iter().all(Option::is_none));
     }
 
     #[test]
