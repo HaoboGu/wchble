@@ -148,6 +148,14 @@ impl FakeRadio {
     pub(crate) fn set_primed(&mut self, primed: bool) {
         self.primed = primed;
     }
+    /// Make the next `respond` return `Ok(Response::Unconfirmed)` without waiting.
+    pub(crate) fn set_response_unconfirmed(&mut self, on_air: bool) {
+        self.response_unconfirmed = Some(on_air);
+    }
+    /// Clock timestamp recorded at the most recent `stop` call.
+    pub(crate) fn last_stop_us(&self) -> u32 {
+        self.last_stop_us
+    }
     pub(crate) fn push(&mut self, window: Window) {
         self.windows.push_back(window);
     }
