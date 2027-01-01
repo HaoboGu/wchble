@@ -27,6 +27,8 @@ jobs:
             features: ch585,controller,hci-compact
           - profile: Compact HCI with one link
             features: ch585,controller,hci-compact,single-link
+          - profile: Compact HCI with two TX credits
+            features: ch585,controller,hci-compact-2tx,single-link
           - profile: CH592 response path with independent HCI storage
             features: ch592-tifs,controller,single-link,hci-compact,hci-packet-128
           - profile: CH585 multi-link
@@ -126,6 +128,8 @@ jobs:
             features: wchble/hci-compact
           - fixture: trouble-host
             features: compact-peripheral
+          - fixture: trouble-host
+            features: paired-tx
           - fixture: secure-host
             features: secure,wchble/hci-compact,wchble/single-link,trouble-host/default-packet-pool-size-8
           - fixture: secure-host
@@ -182,6 +186,11 @@ jobs:
           - example: ch585-trouble-gatt
             trouble: true
             features: split-highcode,compact-peripheral,host-pool-8
+            profile: size
+            budget: --chip ch585 --max-flash 163840 --max-static-ram 25600
+          - example: ch585-trouble-gatt
+            trouble: true
+            features: long-run,split-highcode,paired-tx,host-pool-8
             profile: size
             budget: --chip ch585 --max-flash 163840 --max-static-ram 25600
           - example: ch585-trouble-gatt
@@ -404,7 +413,7 @@ jobs:
               limits+=(--require-highcode wchble::ll::link::connection_event
                        --require-highcode wchble::ll::link::receive_window
                        --require-highcode wchble::ll::link::transmit)
-              if [[ "$FEATURES" == *compact-peripheral* ]]; then
+              if [[ "$FEATURES" == *compact-peripheral* || "$FEATURES" == *paired-tx* ]]; then
                 limits+=(--require-highcode ch585_trouble_gatt::advertise_channel)
               elif [[ "$FEATURES" == *hogp* || "$FEATURES" == *cp,* ]]; then
                 limits+=(--require-highcode wchble::ll::link::central::connection_event)

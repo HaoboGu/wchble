@@ -21,7 +21,11 @@ pub const ACL_HOST_PACKET_LENGTH: usize =
     };
 /// Global Host ACL credits. Each bridge reserves this many TX slots.
 #[cfg(feature = "hci-compact")]
-pub const ACL_CREDITS: usize = 1;
+pub const ACL_CREDITS: usize = if cfg!(feature = "hci-compact-2tx") {
+    2
+} else {
+    1
+};
 #[cfg(not(feature = "hci-compact"))]
 pub const ACL_CREDITS: usize = 5;
 /// Scan reports share this queue with lifecycle events. Two slots stay

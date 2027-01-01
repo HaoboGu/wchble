@@ -1,6 +1,6 @@
 ---
 created_at: "2027-01-01T11:42:56+08:00"
-updated_at: "2027-01-01T11:42:56+08:00"
+updated_at: "2027-01-01T17:02:10+08:00"
 ---
 
 # Firmware resource profiles
@@ -50,6 +50,7 @@ the same tool for CH573, CH582, CH585 and CH592.
 | Default controller | Two links, four command slots, 16 events and five RX packets per link, five shared ACL credits, four controller-to-Host entries |
 | `single-link` | One scheduler and HCI slot, two command slots. Leaves queue depth and radio placement unchanged. |
 | `hci-compact` | Four events and one RX packet per link, one shared ACL credit and two controller-to-Host entries. Leaves packet width unchanged. |
+| `hci-compact-2tx` | Compact queues with two shared ACL credits and two TX slots per link. Leaves link count and packet width unchanged. |
 | `hci-packet-128` | 128-byte HCI packets including the four-byte ACL header, giving 124 payload bytes instead of 251. |
 | `ch592-tifs` | CH592 response path in SRAM with the bulk LL in Flash. Preserves the normal privacy cache and control FIFO policy. |
 | `small-ram` | Compatible preset with compact queues, one link unless `dual-link` is set, smaller privacy storage and chip-specific placement and packet limits. |
@@ -64,13 +65,13 @@ Review the resolved features with `cargo tree -e features -i wchble`.
 `split-highcode` moves main into Flash. The single-peripheral advertising
 exchange stays in SRAM from ADV through SCAN_RSP. `compact-peripheral`
 selects `single-link,hci-compact`. `host-pool-8` halves Trouble's default
-packet count while retaining its MTU. Keep full queues for throughput and
-multiple links. The size profile uses opt-level s and one codegen unit.
-These settings are opt-in pending CH585 radio timing and load tests.
+packet count while retaining its MTU. Keep full queues for latency-sensitive
+traffic and multiple links. The size profile uses opt-level s and one codegen
+unit. All resource reductions remain opt-in.
 
 | Image | Flash (B) | Static RAM (B) | Highcode (B) | Fixed main frame (B) |
 | --- | ---: | ---: | ---: | ---: |
-| Parent dee402f, release | 205248 | 55496 | 45476 | 36032 |
+| Baseline dee402f, release | 205248 | 55496 | 45476 | 36032 |
 | Updated default, release | 205300 | 55548 | 45528 | 36016 |
 | Split only, release | 205916 | 37360 | 27340 | 36016 |
 | Split + compact, release | 198592 | 35200 | 25768 | 22784 |
@@ -82,6 +83,55 @@ The `hogp,split-highcode` and `cp,privacy,split-highcode` images linked
 under `--profile size` with full HCI queues at 303932 and 299124 Flash bytes.
 Their original release configurations still exceed the link budget. These
 figures describe specific builds. Recheck each compiler and feature set.
+
+### CH585 board results for PR #131
+
+Rust 1.95.0, HAL `68df425`, data `69a3786` and Trouble `3aa6fd2` were
+pinned for the comparison. A used ancestor `dee402f`. B through F used
+`bd42936` and correspond to the next five rows above, ending at pool 8.
+Each image passed three boots of three CoreBluetooth GATT cycles (54 cycles
+in the planned matrix). Each cycle completed five reads, thirteen writes
+and ten notifications. The first E download hit an external timeout before
+a verified boot. Its replacement passed with the same ELF. Bidirectional
+captures covered every image with gaps. Calibrated T_IFS and peak stack
+usage remain unmeasured. Full CodeFlash and DataFlash readback matched the
+originals after restoration.
+
+The load test serialized a four-byte Write Request and its matching
+notification for over 300 s per run. The client unsubscribed for a readback
+every 30 s. L0 used release defaults plus `long-run`. L1 used the size
+profile with `long-run,split-highcode,compact-peripheral,host-pool-8`.
+The interval was 30 ms, ATT MTU 124 and effective DLE 247 octets each way.
+
+| Run order | Completed / attempted | Transactions/s | Notification RTT p50 / p95 (ms) |
+| --- | ---: | ---: | ---: |
+| L0 | 4895 / 4895 | 16.304 | 59.938 / 62.535 |
+| L1 | 2446 / 2446 | 8.143 | 119.917 / 149.354 |
+| L1 repeat | 2465 / 2465 | 8.206 | 119.910 / 122.559 |
+| L0 repeat | 4911 / 4911 | 16.357 | 59.945 / 62.226 |
+
+No supervision loss or RX backpressure was reported. In the reverse-order
+LE 1M captures, the response usually followed the write by one event on both
+images. The notification shared the response event in 4861/4877 matched L0
+samples. It followed two events later in 2407/2446 L1 samples. Multiple
+settings changed together, so these runs cannot isolate the pool's effect.
+
+### Two-credit candidate
+
+One ACL credit forces Trouble to wait for completion of the Write Response
+before it can queue the notification. The native Trouble fixture caps the
+same controller build at one and two credits and withholds the first ACK.
+With two, the LL sees a queued notification when choosing the More Data bit
+on the response. This makes same-event delivery possible. Radio scheduling
+and the peer still determine the observed latency.
+
+Build the L2 candidate from `examples/ch585-trouble-gatt` with
+`cargo build --locked --profile size --features long-run,split-highcode,paired-tx,host-pool-8`.
+`paired-tx` selects `compact-peripheral` plus `hci-compact-2tx`. Relative to
+L1, the linked image uses 149736 B Flash (+212), 25596 B static RAM (+88),
+17196 B highcode (+88, included in static RAM) and a 20800 B fixed main
+frame (+528). Only 4 B remain under the 25600 B static RAM budget. This
+candidate has **no board result yet**. Keep L0 as the latency reference.
 
 ## CH592 board check
 

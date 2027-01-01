@@ -1,11 +1,11 @@
 ---
 created_at: "2026-11-10T00:30:18+08:00"
-updated_at: "2027-01-01T02:45:45+08:00"
+updated_at: "2027-01-01T17:02:10+08:00"
 ---
 
 # wchble BLE bring-up backlog
 
-Updated 2026-12-31. Open checkboxes here are **active product-readiness
+Updated 2027-01-01. Open checkboxes here are **active product-readiness
 gates only**. Deferred, hardware-blocked and non-blocking follow-ups live in
 [Deferred / Parked](#deferred--parked) without open checkboxes. Do not retry
 away failures or retroactively change archived results. Stage status follows
@@ -572,6 +572,18 @@ separate CH582M receiver in #110. Remaining extended-scan scope
 No open checkboxes in this section. These items are explicitly deferred,
 hardware-blocked, optional, or non-blocking. Revisit only when a product
 need, hardware or size scheme unblocks them.
+
+### CH585 resource profiles (PR #131)
+
+- Repeat the [serialized write and notification test](docs/resource-profiles.md#ch585-board-results-for-pr-131)
+  in L1, L2, L2, L1 order, with L0 as the reference. Keep the compiler,
+  packet pool, placement, peer and 30 ms interval fixed across L1 and L2.
+  Record exact delivery, throughput, p50/p95/p99, response-to-notification
+  event gaps, backpressure and supervision loss. Measure peak stack headroom
+  and calibrated T_IFS separately before changing defaults.
+- S0/S1 (privacy), CP (dual role) and HID passed the applicable build checks.
+  Board tests were blocked by occupied persistent bond slots. Use isolated
+  storage or a dedicated test board before running these four images.
 
 ### CH592 review follow-ups
 
