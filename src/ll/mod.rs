@@ -41,4 +41,12 @@ impl LinkLayer {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub fn reset_in_place(&mut self) {
+        self.role = None;
+        self.adv.reset_in_place();
+        self.ext_adv.reset_in_place();
+        self.periodic.reset_in_place();
+        self.conn = conn::ConnState::default();
+    }
 }

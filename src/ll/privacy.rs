@@ -237,6 +237,34 @@ impl Privacy {
         }
     }
 
+    pub fn reset_in_place(&mut self) {
+        for entry in &mut self.entries {
+            *entry = ResolvingEntry::empty();
+        }
+        self.used = 0;
+        #[cfg(not(feature = "small-ram"))]
+        for table in &mut self.tables {
+            *table = None;
+        }
+        self.local_irk = [0; 16];
+        self.local_table = None;
+        self.rpa = None;
+        self.stamp_valid = false;
+        self.rotated_at_us = 0;
+        self.timeout_us = DEFAULT_TIMEOUT_US;
+        self.resolution_enabled = false;
+        self.own_addr_type = 0;
+        self.adv_filter_policy = 0;
+        for slot in &mut self.fal {
+            *slot = None;
+        }
+        self.fal_len = 0;
+        self.pending = None;
+        self.cached_identity = None;
+        self.generation = 0;
+        self.stats = PrivacyStats::default();
+    }
+
     // ---- resolving list -------------------------------------------------
 
     pub fn len(&self) -> u8 {

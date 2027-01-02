@@ -869,7 +869,9 @@ impl ConnectionBridge {
         self.info = None;
         self.retire(None, self.link_key());
         transport::set_link(self.slot, None);
-        self.events = [None; EVENT_CAPACITY];
+        for slot in &mut self.events {
+            *slot = None;
+        }
         self.radio_request = None;
         self.update_request = None;
         self.disconnecting = false;
@@ -1034,8 +1036,12 @@ impl ConnectionBridge {
     /// which clears both links; a handle drains only that link's packets.
     fn retire(&mut self, handle: Option<u16>, key: LinkKey) {
         self.bump_generation();
-        self.tx = [None; ACL_CREDITS];
-        self.rx = [None; RX_CAPACITY];
+        for slot in &mut self.tx {
+            *slot = None;
+        }
+        for slot in &mut self.rx {
+            *slot = None;
+        }
         self.completed = 0;
         self.data_length_request = None;
         self.phy_request = None;

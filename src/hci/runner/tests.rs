@@ -5761,3 +5761,109 @@ fn dtm_v2_phy_gate_and_busy_roles() {
         assert!(!runner.reset_pending());
     });
 }
+
+#[test]
+fn le_set_adv_params_directed_low_and_high_duty_build_adv_direct_ind() {
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut runner = SoftRunner::new();
+    let own = [0xC1, 0xFF, 0xEE, 0x00, 0x00, 0xC1];
+    let peer = [0x11, 0x22, 0x33, 0x44, 0x55, 0xC2];
+
+    pollster::block_on(async {
+        inject_cmd(0x2005, &own);
+        runner.serve_one().await;
+        expect_command_complete(0x2005, HCI_SUCCESS, &[]);
+
+        // Invalid Peer_Address_Type (> 1) is rejected for directed advertising.
+        let mut params = [0u8; 15];
+        params[0..2].copy_from_slice(&0x00a0u16.to_le_bytes());
+        params[2..4].copy_from_slice(&0x00a0u16.to_le_bytes());
+        params[4] = 0x04; // ADV_DIRECT_IND low duty
+        params[5] = 0x01; // random own
+        params[6] = 0x02; // invalid peer type
+        params[7..13].copy_from_slice(&peer);
+        params[13] = 0x07;
+        inject_cmd(0x2006, &params);
+        runner.serve_one().await;
+        expect_command_complete(0x2006, HCI_INVALID_PARAMETERS, &[]);
+
+        // Low-duty ADV_DIRECT_IND (0x04) with random peer succeeds and builds 14-byte PDU.
+        params[6] = 0x01; // random peer
+        params[14] = 0x03; // filter policy ignored for directed advertising
+        inject_cmd(0x2006, &params);
+        runner.serve_one().await;
+        expect_command_complete(0x2006, HCI_SUCCESS, &[]);
+        assert_eq!(runner.ll.adv.directed_peer, Some((peer, true)));
+        assert_eq!(runner.ll.adv.interval_slots, 0x00a0);
+
+        inject_cmd(0x200a, &[1]);
+        runner.serve_one().await;
+        expect_command_complete(0x200a, HCI_SUCCESS, &[]);
+        let mut pdu = [0u8; 40];
+        assert_eq!(runner.build_adv_pdu(&mut pdu), Some(14));
+        assert_eq!(pdu[0], 0xc1); // ADV_DIRECT_IND | TxAdd | RxAdd
+        assert_eq!(pdu[1], 12);
+        assert_eq!(&pdu[2..8], &own);
+        assert_eq!(&pdu[8..14], &peer);
+
+        // Disable, switch to high-duty ADV_DIRECT_IND (0x01): intervals are ignored.
+        inject_cmd(0x200a, &[0]);
+        runner.serve_one().await;
+        expect_command_complete(0x200a, HCI_SUCCESS, &[]);
+        params[0..4].fill(0);
+        params[4] = 0x01; // high duty
+        params[6] = 0x00; // public peer
+        inject_cmd(0x2006, &params);
+        runner.serve_one().await;
+        expect_command_complete(0x2006, HCI_SUCCESS, &[]);
+        assert_eq!(runner.ll.adv.directed_peer, Some((peer, false)));
+        assert_eq!(runner.ll.adv.interval_slots, 0x0006);
+
+        // Switching back to undirected ADV_IND (0x00) clears directed_peer.
+        params[0..2].copy_from_slice(&0x00a0u16.to_le_bytes());
+        params[2..4].copy_from_slice(&0x00a0u16.to_le_bytes());
+        params[4] = 0x00;
+        params[14] = 0x00;
+        inject_cmd(0x2006, &params);
+        runner.serve_one().await;
+        expect_command_complete(0x2006, HCI_SUCCESS, &[]);
+        assert_eq!(runner.ll.adv.directed_peer, None);
+    });
+}
+
+#[test]
+fn reset_clears_directed_adv_and_privacy_in_place() {
+    let _guard = test_lock();
+    transport::drain_channels_for_test();
+    let mut runner = SoftRunner::new();
+    runner.ll.adv.chsel = true;
+    runner.set_random_addr([0x10, 0x20, 0x30, 0x40, 0x50, 0xc0]);
+    let peer = [0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xca];
+    runner.ll.adv.directed_peer = Some((peer, true));
+    runner
+        .privacy
+        .add(ResolvingEntry {
+            peer_kind: 1,
+            peer_address: peer,
+            peer_irk: [0x11; 16],
+            local_irk: [0x22; 16],
+            privacy_mode: 0,
+        })
+        .unwrap();
+    runner.privacy.set_enabled(true);
+    runner.privacy.fal_add(1, peer).unwrap();
+
+    pollster::block_on(async {
+        inject_cmd(0x0c03, &[]);
+        runner.serve_one().await;
+        expect_command_complete(0x0c03, HCI_SUCCESS, &[]);
+    });
+
+    assert!(runner.ll.adv.chsel);
+    assert_eq!(runner.ll.adv.directed_peer, None);
+    assert_eq!(runner.ll.adv.own_addr, [0x10, 0x20, 0x30, 0x40, 0x50, 0xc0]);
+    assert!(runner.privacy.is_empty());
+    assert!(!runner.privacy.enabled());
+    assert_eq!(runner.privacy.fal_len(), 0);
+}

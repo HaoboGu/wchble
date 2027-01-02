@@ -23,6 +23,9 @@ pub struct AdvState {
     pub data: [u8; ADV_DATA_MAX],
     pub scan_rsp_len: u8,
     pub scan_rsp: [u8; ADV_DATA_MAX],
+    /// Directed advertising target `(TargetA, RxAdd=random)` for `ADV_DIRECT_IND`;
+    /// `None` for undirected `ADV_IND`.
+    pub directed_peer: Option<([u8; 6], bool)>,
 }
 
 impl Default for AdvState {
@@ -38,6 +41,7 @@ impl Default for AdvState {
             data: [0; ADV_DATA_MAX],
             scan_rsp_len: 0,
             scan_rsp: [0; ADV_DATA_MAX],
+            directed_peer: None,
         }
     }
 }
@@ -155,6 +159,40 @@ impl AdvState {
         }
         Some(total)
     }
+
+    /// Build a legacy ADV_DIRECT_IND PDU into `out` (header + AdvA + TargetA).
+    ///
+    /// Returns `None` when advertising is disabled, no directed peer is
+    /// configured, or `out` is smaller than 14 bytes.
+    pub fn build_adv_direct_ind(&self, out: &mut [u8]) -> Option<usize> {
+        let (target_addr, target_random) = self.directed_peer?;
+        if !self.enabled || out.len() < 14 {
+            return None;
+        }
+        // PDU header: ADV_DIRECT_IND (1), ChSel, TxAdd = own random, RxAdd = target random.
+        out[0] = 0x01
+            | if self.chsel { 0x20 } else { 0x00 }
+            | if self.random_addr { 0x40 } else { 0x00 }
+            | if target_random { 0x80 } else { 0x00 };
+        out[1] = 12;
+        out[2..8].copy_from_slice(&self.own_addr);
+        out[8..14].copy_from_slice(&target_addr);
+        Some(14)
+    }
+
+    pub fn reset_in_place(&mut self) {
+        self.enabled = false;
+        self.interval_slots = 0x0020;
+        self.channel_map = 0x07;
+        self.own_addr = [0; 6];
+        self.random_addr = true;
+        self.chsel = false;
+        self.data_len = 0;
+        self.data.fill(0);
+        self.scan_rsp_len = 0;
+        self.scan_rsp.fill(0);
+        self.directed_peer = None;
+    }
 }
 
 /// Max advertising data in one AUX_ADV_IND:
@@ -215,6 +253,26 @@ impl Default for ExtAdvState {
             events_done: 0,
             enabled_at_us: 0,
         }
+    }
+}
+
+impl ExtAdvState {
+    pub fn reset_in_place(&mut self) {
+        self.configured = false;
+        self.enabled = false;
+        self.interval_slots = 0x0100;
+        self.channel_map = 0x07;
+        self.own_addr = [0; 6];
+        self.random_addr = true;
+        self.adv_sid = 0;
+        self.did = 0;
+        self.aux_phy = 0x01;
+        self.data_len = 0;
+        self.data.fill(0);
+        self.duration_10ms = 0;
+        self.max_events = 0;
+        self.events_done = 0;
+        self.enabled_at_us = 0;
     }
 }
 
@@ -456,6 +514,26 @@ impl Default for PeriodicAdvState {
 }
 
 impl PeriodicAdvState {
+    pub fn reset_in_place(&mut self) {
+        self.configured = false;
+        self.enabled = false;
+        self.interval_slots = 80;
+        self.properties = 0;
+        self.include_adi = true;
+        self.adv_sid = 0;
+        self.did = 0;
+        self.own_addr = [0; 6];
+        self.random_addr = true;
+        self.tx_power = 0;
+        self.sync_offset_us = 5_000;
+        self.access_addr = 0x1234_5678;
+        self.crc_init = 0x12_3456;
+        self.channel_map = [0xff, 0xff, 0xff, 0xff, 0x1f];
+        self.event_counter = 0;
+        self.data_len = 0;
+        self.data.fill(0);
+    }
+
     pub fn adi(&self) -> [u8; 2] {
         (((self.adv_sid as u16) << 12) | (self.did & 0x0fff)).to_le_bytes()
     }
@@ -958,6 +1036,92 @@ mod tests {
             adv.event_interval_us(u16::MAX),
             20_000 + u32::from(u16::MAX % 10_001)
         );
+    }
+
+    #[test]
+    fn build_adv_direct_ind_encodes_header_and_addresses() {
+        let mut adv = AdvState::default();
+        adv.own_addr = [0x11, 0x22, 0x33, 0x44, 0x55, 0xc6];
+        adv.random_addr = true;
+        adv.chsel = true;
+        let mut out = [0u8; 14];
+        // Disabled and undirected both return None.
+        assert_eq!(adv.build_adv_direct_ind(&mut out), None);
+        adv.enabled = true;
+        assert_eq!(adv.build_adv_direct_ind(&mut out), None);
+
+        let peer = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xcf];
+        adv.directed_peer = Some((peer, true));
+        assert_eq!(adv.build_adv_direct_ind(&mut out[..13]), None);
+        assert_eq!(adv.build_adv_direct_ind(&mut out), Some(14));
+        // ADV_DIRECT_IND (0x01) | ChSel (0x20) | TxAdd (0x40) | RxAdd (0x80) = 0xe1
+        assert_eq!(out[0], 0xe1);
+        assert_eq!(out[1], 12);
+        assert_eq!(&out[2..8], &adv.own_addr);
+        assert_eq!(&out[8..14], &peer);
+
+        // Public own + public target, no ChSel.
+        adv.random_addr = false;
+        adv.chsel = false;
+        adv.directed_peer = Some((peer, false));
+        assert_eq!(adv.build_adv_direct_ind(&mut out), Some(14));
+        assert_eq!(out[0], 0x01);
+        assert_eq!(out[1], 12);
+    }
+
+    #[test]
+    fn reset_in_place_matches_default() {
+        let mut adv = AdvState::default();
+        adv.enabled = true;
+        adv.interval_slots = 0x0100;
+        adv.channel_map = 0x01;
+        adv.own_addr = [1, 2, 3, 4, 5, 6];
+        adv.random_addr = false;
+        adv.chsel = true;
+        adv.set_adv_data(3, &[1, 2, 3]);
+        adv.set_scan_rsp(2, &[4, 5]);
+        adv.directed_peer = Some(([9; 6], true));
+        adv.reset_in_place();
+        assert_eq!(adv, AdvState::default());
+
+        let mut ext = ExtAdvState::default();
+        ext.configured = true;
+        ext.enabled = true;
+        ext.interval_slots = 0x0200;
+        ext.own_addr = [7; 6];
+        ext.random_addr = false;
+        ext.adv_sid = 5;
+        ext.did = 42;
+        ext.aux_phy = 2;
+        ext.data_len = 4;
+        ext.data[..4].copy_from_slice(&[1, 2, 3, 4]);
+        ext.duration_10ms = 10;
+        ext.max_events = 3;
+        ext.events_done = 2;
+        ext.enabled_at_us = 1234;
+        ext.reset_in_place();
+        assert_eq!(ext, ExtAdvState::default());
+
+        let mut per = PeriodicAdvState::default();
+        per.configured = true;
+        per.enabled = true;
+        per.interval_slots = 120;
+        per.properties = 0x40;
+        per.include_adi = false;
+        per.adv_sid = 3;
+        per.did = 9;
+        per.own_addr = [8; 6];
+        per.random_addr = false;
+        per.tx_power = -5;
+        per.sync_offset_us = 9_000;
+        per.access_addr = 0xdead_beef;
+        per.crc_init = 0x65_4321;
+        per.channel_map = [1, 2, 3, 4, 5];
+        per.event_counter = 7;
+        per.data_len = 3;
+        per.data[..3].copy_from_slice(&[7, 8, 9]);
+        per.reset_in_place();
+        assert_eq!(per, PeriodicAdvState::default());
     }
 }
 

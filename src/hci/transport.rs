@@ -508,17 +508,13 @@ fn poll_write_host_bytes(
             scope
         }
     };
-    loop {
-        match HOST_TO_CONTROLLER.try_send(host) {
-            Ok(()) => return core::task::Poll::Ready(Ok(())),
-            Err(embassy_sync::channel::TrySendError::Full(returned)) => {
-                host = returned;
-                if HOST_TO_CONTROLLER.poll_ready_to_send(cx).is_pending() {
-                    return core::task::Poll::Pending;
-                }
-            }
-        }
+    if HOST_TO_CONTROLLER.try_send(host).is_ok() {
+        return core::task::Poll::Ready(Ok(()));
     }
+    if HOST_TO_CONTROLLER.poll_ready_to_send(cx).is_ready() {
+        cx.waker().wake_by_ref();
+    }
+    core::task::Poll::Pending
 }
 
 /// Drain one Host→Controller packet (async).
@@ -717,20 +713,17 @@ pub(crate) fn discard_all_connection_data() {
     }
 }
 
-// Rewrite one packet at a time and iterate the retained prefix by reference.
-// Passing packets through Option and consuming the array iterator materialized
-// extra packet and queue copies on the CH573 reset/disconnect stack.
+// Rotate one packet at a time through the FIFO channel so no array of retained
+// packets sits on the reset/disconnect stack.
 fn retain_output(mut rewrite: impl FnMut(&mut ControllerPacket) -> bool) {
-    let mut retained = [None; CONTROLLER_TO_HOST_CAPACITY];
-    let mut count = 0;
-    while let Ok(mut entry) = CONTROLLER_TO_HOST.try_receive() {
+    let count = CONTROLLER_TO_HOST.len();
+    for _ in 0..count {
+        let Ok(mut entry) = CONTROLLER_TO_HOST.try_receive() else {
+            break;
+        };
         if rewrite(&mut entry) {
-            retained[count] = Some(entry);
-            count += 1;
+            let _ = CONTROLLER_TO_HOST.try_send(entry);
         }
-    }
-    for &entry in retained[..count].iter().flatten() {
-        let _ = CONTROLLER_TO_HOST.try_send(entry);
     }
 }
 

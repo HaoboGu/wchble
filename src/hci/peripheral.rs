@@ -518,7 +518,8 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
         };
 
         let pdu = &self.resources.rx.0[..packet.len];
-        if soft.ll.adv.validate_scan_req(pdu, packet.crc_ok) {
+        if soft.ll.adv.directed_peer.is_none() && soft.ll.adv.validate_scan_req(pdu, packet.crc_ok)
+        {
             let scanner = [pdu[2], pdu[3], pdu[4], pdu[5], pdu[6], pdu[7]];
             if soft.scan_request_allowed(scanner, pdu[0] & 0x40 != 0) {
                 idle.on_event(PeripheralEvent::ScanReqAllowed);
@@ -543,7 +544,15 @@ impl<'a, A: AesFromKey> PeripheralRunner<'a, A> {
             match ConnectParams::parse(pdu, packet.crc_ok, own_addr, random_addr) {
                 Ok(params) => {
                     let started = clock.now_us();
-                    let accepted = soft.admit_connection(params.peer_addr, params.peer_random);
+                    let accepted = match soft.ll.adv.directed_peer {
+                        Some((target_addr, target_random))
+                            if params.peer_addr != target_addr
+                                || params.peer_random != target_random =>
+                        {
+                            false
+                        }
+                        _ => soft.admit_connection(params.peer_addr, params.peer_random),
+                    };
                     let admit_us = clock.now_us().wrapping_sub(started);
                     if !accepted {
                         idle.on_event(PeripheralEvent::ConnectRejected { admit_us });

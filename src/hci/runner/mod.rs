@@ -208,7 +208,9 @@ impl DedupCache {
     }
 
     fn clear(&mut self) {
-        self.entries = [DedupEntry::EMPTY; DEDUP_SLOTS];
+        for entry in &mut self.entries {
+            *entry = DedupEntry::EMPTY;
+        }
         self.next = 0;
     }
 
@@ -1339,10 +1341,13 @@ impl SoftRunner {
         }
     }
 
+    #[inline(never)]
     fn finish_reset(&mut self) {
         self.reset_pending = false;
         self.reset_radio_ack = true;
-        self.pending_input = [None; MAX_LINKS];
+        for slot in &mut self.pending_input {
+            *slot = None;
+        }
         self.flush_slot = 0;
         self.event_mask = u64::MAX;
         self.le_event_mask = 0x1f;
@@ -1352,7 +1357,7 @@ impl SoftRunner {
         // HCI state. The Host sends Reset before advertising; losing it here
         // silently downgrades every link to CSA #1.
         let adv_chsel = self.ll.adv.chsel;
-        self.ll = LinkLayer::new();
+        self.ll.reset_in_place();
         self.ll.adv.chsel = adv_chsel;
         self.scan = ScanState::default();
         self.ext_scan = ExtScanState::default();
@@ -1370,17 +1375,19 @@ impl SoftRunner {
         self.adv_own_addr_type = OWN_ADDR_UNSET;
         // All advertising sets are cleared on HCI reset (Core 7.8.60 note).
         self.ext_own_addr_type = OWN_ADDR_UNSET;
-        self.ll.ext_adv = crate::ll::adv::ExtAdvState::default();
-        self.ll.periodic = crate::ll::adv::PeriodicAdvState::default();
-        self.periodic_list = [PeriodicListEntry::default(); PERIODIC_LIST_MAX];
+        for entry in &mut self.periodic_list {
+            *entry = PeriodicListEntry::default();
+        }
         self.create_sync = None;
         self.sync = None;
         self.test_mode = None;
         self.sync_receive_enabled = true;
-        self.pending_sync_meta = [None; 2];
-        self.privacy = Privacy::new();
-        // `LinkLayer::new` resets AdvA to a zero random address; restore the
-        // selected own address even when only a public BD_ADDR is known.
+        for slot in &mut self.pending_sync_meta {
+            *slot = None;
+        }
+        self.privacy.reset_in_place();
+        // `LinkLayer::reset_in_place` resets AdvA to a zero random address; restore
+        // the selected own address even when only a public BD_ADDR is known.
         self.sync_adv_addr(false);
         self.pending_reply = Some(transport::command_complete_packet(0x0c03, HCI_SUCCESS, &[]));
     }

@@ -16,27 +16,58 @@ impl SoftRunner {
         self.ll.adv.channels()
     }
 
-    /// Build the current ADV_IND PDU when advertising is enabled.
+    /// Build the current legacy advertising PDU (`ADV_IND` or `ADV_DIRECT_IND`)
+    /// when advertising is enabled.
     pub fn build_adv_pdu(&self, out: &mut [u8]) -> Option<usize> {
-        self.ll.adv.build_adv_ind(out)
+        if self.ll.adv.directed_peer.is_some() {
+            self.ll.adv.build_adv_direct_ind(out)
+        } else {
+            self.ll.adv.build_adv_ind(out)
+        }
     }
 
     pub(super) fn set_adv_params(&mut self, params: &[u8]) -> Result<&'static [u8], u8> {
         if self.ll.adv.enabled {
             return Err(HCI_COMMAND_DISALLOWED);
         }
+        // Support ADV_IND (0x00), ADV_DIRECT_IND high duty cycle (0x01), and
+        // ADV_DIRECT_IND low duty cycle (0x04).
+        let adv_type = params[4];
+        let directed = match adv_type {
+            0x00 => false,
+            0x01 | 0x04 => true,
+            _ => return Err(HCI_INVALID_PARAMETERS),
+        };
         let min = u16::from_le_bytes([params[0], params[1]]);
         let max = u16::from_le_bytes([params[2], params[3]]);
-        if !(0x20..=0x4000).contains(&min) || !(min..=0x4000).contains(&max) {
+        // Core 5.4 Vol 4 Part E §7.8.5: intervals are ignored for high-duty directed adv.
+        let interval_slots = if adv_type == 0x01 {
+            0x0006
+        } else {
+            if !(0x20..=0x4000).contains(&min) || !(min..=0x4000).contains(&max) {
+                return Err(HCI_INVALID_PARAMETERS);
+            }
+            min
+        };
+        if params[5] > 3 || params[13] == 0 || params[13] & !7 != 0 {
             return Err(HCI_INVALID_PARAMETERS);
         }
-        // This RF owner supports ADV_IND, own address type 0..=3, and a
-        // nonempty primary advertising channel map.
-        if params[4] != 0 || params[5] > 3 || params[13] == 0 || params[13] & !7 != 0 {
-            return Err(HCI_INVALID_PARAMETERS);
-        }
+        let directed_peer = if directed {
+            if params[6] > 1 {
+                return Err(HCI_INVALID_PARAMETERS);
+            }
+            let mut peer = [0u8; 6];
+            peer.copy_from_slice(&params[7..13]);
+            Some((peer, params[6] == 1))
+        } else {
+            None
+        };
         let policy = params[14];
-        if self.empty_scan_filter_required {
+        if directed {
+            if policy > 3 {
+                return Err(HCI_INVALID_PARAMETERS);
+            }
+        } else if self.empty_scan_filter_required {
             if policy > 3 {
                 return Err(HCI_INVALID_PARAMETERS);
             }
@@ -46,9 +77,11 @@ impl SoftRunner {
         } else if !matches!(policy, 0 | 2) {
             return Err(HCI_INVALID_PARAMETERS);
         }
-        self.ll.adv.interval_slots = min;
+        self.ll.adv.interval_slots = interval_slots;
         self.ll.adv.channel_map = params[13];
-        self.privacy.set_filter_policy(policy);
+        self.ll.adv.directed_peer = directed_peer;
+        self.privacy
+            .set_filter_policy(if directed { 0 } else { policy });
         self.adv_own_addr_type = params[5];
         self.privacy.set_own_addr_type(params[5]);
         self.sync_adv_addr(false);
