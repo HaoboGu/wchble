@@ -221,14 +221,13 @@ unsafe fn leave_raw(z: *mut L) {
 }
 
 /// `z = x^-1` in the Montgomery domain (or 0 if `x == 0`), via `x^(p-2)`.
-/// `z` may alias `x`.
+/// `z` may alias `x`; `scratch` must be distinct from both.
 ///
 /// The exponent is public, so the bit-dependent multiplies may branch.
 #[inline(never)]
-unsafe fn inv_raw(z: *mut L, x: *const L) {
-    let mut bitval = [0u32; 8];
+unsafe fn inv_raw(z: *mut L, x: *const L, scratch: *mut L) {
     for i in 0..8 {
-        bitval[i] = ld(x, i);
+        st(scratch, i, ld(x, i));
     }
     for i in 0..8 {
         st(z, i, 0);
@@ -240,9 +239,9 @@ unsafe fn inv_raw(z: *mut L, x: *const L) {
     loop {
         for _ in 0..32 {
             if limb & 1 != 0 {
-                mont_mul_raw(z, z, &bitval);
+                mont_mul_raw(z, z, scratch);
             }
-            mont_mul_raw(&mut bitval, &bitval, &bitval);
+            mont_mul_raw(scratch, scratch, scratch);
             limb >>= 1;
         }
         if i == 7 {
@@ -251,7 +250,6 @@ unsafe fn inv_raw(z: *mut L, x: *const L) {
         i += 1;
         limb = P.0[i];
     }
-    crate::wipe32(&mut bitval);
 }
 
 // ---------------------------------------------------------------------------
@@ -303,12 +301,13 @@ pub fn cmov_at<const N: usize>(w: &mut [Fe; N], z: usize, x: usize, c: u32) {
     unsafe { cmov_raw(pz, px, c) }
 }
 
-/// `w[z] = w[x]^-1` in the Montgomery domain.
+/// `w[z] = w[x]^-1` in the Montgomery domain, using `w[scratch]` as temporary.
 #[inline(always)]
-pub fn inv_at<const N: usize>(w: &mut [Fe; N], z: usize, x: usize) {
-    let (pz, px) = (ptr(w, z), ptr(w, x));
-    // SAFETY: as in `mul_at`.
-    unsafe { inv_raw(pz, px) }
+pub fn inv_at<const N: usize>(w: &mut [Fe; N], z: usize, x: usize, scratch: usize) {
+    debug_assert!(scratch != z && scratch != x);
+    let (pz, px, ps) = (ptr(w, z), ptr(w, x), ptr(w, scratch));
+    // SAFETY: all indices were bounds-checked and `scratch` is disjoint from `z` and `x`.
+    unsafe { inv_raw(pz, px, ps) }
 }
 
 /// `w[z] *= 2^256 mod p`.

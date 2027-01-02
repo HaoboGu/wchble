@@ -63,22 +63,22 @@ pub fn on_curve(x: &Fe, y: &Fe) -> bool {
     ok
 }
 
-// Scratchpad slots used by the ladder.
-const X: usize = 0; // accumulator, Jacobian
-const Y: usize = 1;
+// Scratchpad slots shared across `public_key`/`shared_secret` and the ladder.
+pub(crate) const X: usize = 0; // accumulator / output x
+pub(crate) const Y: usize = 1; // accumulator / output y
 const Z: usize = 2;
-const PX: usize = 3; // base point, affine
-const PY: usize = 4;
+pub(crate) const PX: usize = 3; // base point, affine
+pub(crate) const PY: usize = 4;
 const NY: usize = 5; // -py
 const PU: usize = 6; // +-py selected for this bit
-const SO: usize = 7; // odd scalar
+pub(crate) const SO: usize = 7; // input scalar / odd scalar
 const T0: usize = 8; // temporaries shared by double / add_mixed / to_affine
 const T1: usize = 9;
 const T2: usize = 10;
 const T3: usize = 11;
-const SLOTS: usize = 12;
+pub(crate) const SLOTS: usize = 12;
 
-type W = [Fe; SLOTS];
+pub(crate) type W = [Fe; SLOTS];
 
 /// Jacobian doubling, `a = -3`. Complete for points on the curve.
 #[inline(never)]
@@ -158,64 +158,60 @@ fn add_mixed(w: &mut W, qy: usize) {
 /// `(x, y, z) -> (x / z^2, y / z^3)`. If `z == 0`, result is `(0, 0)`.
 #[inline(never)]
 fn to_affine(w: &mut W) {
-    let (zi, t) = (T0, T1);
-    inv_at(w, zi, Z);
+    let (zi, t, scratch) = (T0, T1, T2);
+    inv_at(w, zi, Z, scratch);
     sqr_at(w, t, zi);
     mul_at(w, X, X, t);
     mul_at(w, t, t, zi);
     mul_at(w, Y, Y, t);
 }
 
-/// `(rx, ry) = s * (px, py)`, affine in, affine out, Montgomery domain.
+/// `(w[X], w[Y]) = w[SO] * (w[PX], w[PY])`, affine in, affine out, Montgomery domain.
 ///
 /// Constant-time signed binary ladder: `s` is replaced by the odd `s` or
 /// `n - s` (with the point negated accordingly), then
 /// `R = 2R ± P'` for bits 255 down to 1, selecting the sign with `cmov`.
 #[inline(never)]
-pub fn scalar_mul(rx: &mut Fe, ry: &mut Fe, px: &Fe, py: &Fe, s: &Fe) {
+pub(crate) fn scalar_mul_in_place(w: &mut W) {
     use crate::field::N;
 
-    let mut w = [Fe::ZERO; SLOTS];
-    w[PX] = *px;
-    w[PY] = *py;
-
-    // s_odd = (s even) ? n - s : s
+    // Save input scalar in T0, compute n - s into SO, then select odd scalar.
+    w[T0] = w[SO];
     {
         let mut b = 0u64;
         for i in 0..8 {
-            let d = (N.0[i] as u64).wrapping_sub(s.0[i] as u64).wrapping_sub(b);
+            let d = (N.0[i] as u64)
+                .wrapping_sub(w[T0].0[i] as u64)
+                .wrapping_sub(b);
             w[SO].0[i] = d as u32;
             b = (d >> 63) & 1;
         }
     }
-    let negate = (!s.0[0]) & 1;
-    w[T0] = *s;
-    cmov_at(&mut w, SO, T0, 1 - negate);
+    let negate = (!w[T0].0[0]) & 1;
+    cmov_at(w, SO, T0, 1 - negate);
 
-    sub_at(&mut w, NY, PU, PY); // PU is zero: -py
+    w[PU] = Fe::ZERO;
+    sub_at(w, NY, PU, PY); // PU is zero: -py
 
     // R = P' = (px, (-1)^negate py, 1)
     w[X] = w[PX];
     w[Y] = w[PY];
     w[Z] = Fe([1, 0, 0, 0, 0, 0, 0, 0]);
-    enter_at(&mut w, Z);
-    cmov_at(&mut w, Y, NY, negate);
+    enter_at(w, Z);
+    cmov_at(w, Y, NY, negate);
 
     let mut i = 255;
     while i > 0 {
         let bit = (w[SO].0[i / 32] >> (i % 32)) & 1;
         // py_use = sbit(bit) * (-1)^negate * py
         w[PU] = Fe::ZERO;
-        cmov_at(&mut w, PU, PY, bit ^ negate);
-        cmov_at(&mut w, PU, NY, (1 - bit) ^ negate);
+        cmov_at(w, PU, PY, bit ^ negate);
+        cmov_at(w, PU, NY, (1 - bit) ^ negate);
 
-        double(&mut w);
-        add_mixed(&mut w, PU);
+        double(w);
+        add_mixed(w, PU);
         i -= 1;
     }
 
-    to_affine(&mut w);
-    *rx = w[X];
-    *ry = w[Y];
-    crate::wipe_fe(&mut w);
+    to_affine(w);
 }

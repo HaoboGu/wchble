@@ -55,37 +55,42 @@ fn scalar_ok(k: &Fe) -> bool {
     field::lt(k, &N) && !field::is_zero(k)
 }
 
-/// Decode the peer point, check canonical encoding and the curve equation.
-fn decode_peer(x: &[u8; 32], y: &[u8; 32]) -> Option<(Fe, Fe)> {
-    let (mut x, xok) = decode_checked(x, &P);
-    let (mut y, yok) = decode_checked(y, &P);
+/// Decode the peer point into `(out_x, out_y)`, checking canonical encoding and the curve equation.
+#[inline(never)]
+fn decode_peer_into(x: &[u8; 32], y: &[u8; 32], out_x: &mut Fe, out_y: &mut Fe) -> bool {
+    let (mut px, xok) = decode_checked(x, &P);
+    let (mut py, yok) = decode_checked(y, &P);
     if !(xok && yok) {
-        return None;
+        return false;
     }
-    field::enter_montgomery(&mut x);
-    field::enter_montgomery(&mut y);
-    if point::on_curve(&x, &y) {
-        Some((x, y))
+    field::enter_montgomery(&mut px);
+    field::enter_montgomery(&mut py);
+    if point::on_curve(&px, &py) {
+        *out_x = px;
+        *out_y = py;
+        true
     } else {
-        None
+        false
     }
 }
 
 /// Public key `k * G`, affine `(x, y)` as big-endian bytes.
 pub fn public_key(k: &[u8; 32]) -> Result<([u8; 32], [u8; 32]), Error> {
-    let (mut s, _) = decode_checked(k, &N);
-    if !scalar_ok(&s) {
-        wipe32(&mut s.0);
+    let mut w = [Fe::ZERO; point::SLOTS];
+    let (s, _) = decode_checked(k, &N);
+    w[point::SO] = s;
+    if !scalar_ok(&w[point::SO]) {
+        wipe_fe(&mut w);
         return Err(Error::InvalidKey);
     }
     let (gx, gy) = point::generator();
-    let (mut rx, mut ry) = (field::Fe::ZERO, field::Fe::ZERO);
-    point::scalar_mul(&mut rx, &mut ry, &gx, &gy, &s);
-    wipe32(&mut s.0);
-    field::leave_montgomery(&mut rx);
-    field::leave_montgomery(&mut ry);
-    let out = (rx.to_be_bytes(), ry.to_be_bytes());
-    wipe_fe(&mut [rx, ry]);
+    w[point::PX] = gx;
+    w[point::PY] = gy;
+    point::scalar_mul_in_place(&mut w);
+    field::leave_montgomery(&mut w[point::X]);
+    field::leave_montgomery(&mut w[point::Y]);
+    let out = (w[point::X].to_be_bytes(), w[point::Y].to_be_bytes());
+    wipe_fe(&mut w);
     Ok(out)
 }
 
@@ -95,21 +100,22 @@ pub fn shared_secret(
     peer_x: &[u8; 32],
     peer_y: &[u8; 32],
 ) -> Result<[u8; 32], Error> {
-    let (mut s, _) = decode_checked(k, &N);
-    if !scalar_ok(&s) {
-        wipe32(&mut s.0);
+    let mut w = [Fe::ZERO; point::SLOTS];
+    let (s, _) = decode_checked(k, &N);
+    w[point::SO] = s;
+    if !scalar_ok(&w[point::SO]) {
+        wipe_fe(&mut w);
         return Err(Error::InvalidKey);
     }
-    let Some((px, py)) = decode_peer(peer_x, peer_y) else {
-        wipe32(&mut s.0);
+    let (px, py) = w.split_at_mut(point::PY);
+    if !decode_peer_into(peer_x, peer_y, &mut px[point::PX], &mut py[0]) {
+        wipe_fe(&mut w);
         return Err(Error::InvalidPeer);
-    };
-    let (mut rx, mut ry) = (field::Fe::ZERO, field::Fe::ZERO);
-    point::scalar_mul(&mut rx, &mut ry, &px, &py, &s);
-    wipe32(&mut s.0);
-    field::leave_montgomery(&mut rx);
-    let out = rx.to_be_bytes();
-    wipe_fe(&mut [rx, ry]);
+    }
+    point::scalar_mul_in_place(&mut w);
+    field::leave_montgomery(&mut w[point::X]);
+    let out = w[point::X].to_be_bytes();
+    wipe_fe(&mut w);
     Ok(out)
 }
 
