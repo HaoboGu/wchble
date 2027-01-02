@@ -632,7 +632,7 @@ impl Radio for Ch583Radio {
         start_cputime: Option<u32>,
     ) -> Result<()> {
         self.check_mode(self.phy_tx)?;
-        if !tx_frame_valid(frame) || timeout_half_us == 0 {
+        if !tx_frame_valid(frame) {
             return Err(Error::InvalidState);
         }
         if !self.stop(clock) {
@@ -665,7 +665,11 @@ impl Radio for Ch583Radio {
         regs::rmw(BB_BASE, bb::RFCTRL, 0, 0x0080_0000);
         regs::rmw(BB_BASE, bb::AUTOCFG, autocfg::ARM_MASK, 0);
         regs::write(LLE_BASE, lle::CMD, lle583::TX);
-        let timeout_us = timeout_half_us.div_ceil(2);
+        let timeout_us = if timeout_half_us == 0 {
+            10_000
+        } else {
+            timeout_half_us.div_ceil(2)
+        };
         loop {
             let status = regs::read(LLE_BASE, lle::IRQSTAT);
             if status & lle583_irq::TX_DONE != 0 {
